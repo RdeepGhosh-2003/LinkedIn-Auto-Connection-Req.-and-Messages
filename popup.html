@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LinkedIn Referral Connector</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <div class="logo">in+</div>
+        <div>
+          <h1>Referral Connector</h1>
+          <p class="subtitle">Filter • Connect • Log • Referral Queue • v1.6.0</p>
+        </div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button id="headerOpenQueue" class="btn-ghost" title="Open Referral DM Queue dashboard">Queue ↗</button>
+        <button id="headerOpenSheet" class="btn-ghost" title="Open linked Google Sheet" hidden>Sheet ↗</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="run">Run</button>
+      <button class="tab" data-tab="log">Log <span id="logCountBadge" class="badge">0</span></button>
+      <button class="tab" data-tab="sheet">Sheet &amp; Rules</button>
+    </nav>
+
+    <!-- RUN TAB -->
+    <section id="tab-run" class="panel active">
+      <div id="pageNotice" class="notice info">Checking active tab…</div>
+      <div id="blockerAlert" class="notice error" hidden></div>
+
+      <div class="card">
+        <label class="field-label" for="targetCompanyRun">Target Company (name or LinkedIn company URL)</label>
+        <div class="input-row">
+          <input type="text" id="targetCompanyRun" placeholder="e.g. Flipkart, Amazon, Swiggy" />
+          <button id="btnOpenCompanySearch" class="btn btn-secondary btn-sm">Open Search ↗</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="status-row">
+          <span id="statusDot" class="dot idle"></span>
+          <span id="statusText" class="status-text">Ready</span>
+        </div>
+        <div class="stats-grid">
+          <div class="stat">
+            <span class="stat-val" id="statSent">0</span>
+            <span class="stat-lbl">Sent</span>
+          </div>
+          <div class="stat">
+            <span class="stat-val" id="statMatched">0</span>
+            <span class="stat-lbl">Matched</span>
+          </div>
+          <div class="stat">
+            <span class="stat-val" id="statSkipped">0</span>
+            <span class="stat-lbl">Skipped</span>
+          </div>
+          <div class="stat">
+            <span class="stat-val" id="statInterns">0</span>
+            <span class="stat-lbl">Interns Skip</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card form-compact">
+        <label class="toggle-row">
+          <span>Skip interns, trainees, students &amp; freshers</span>
+          <input type="checkbox" id="skipInterns" />
+        </label>
+        <label class="toggle-row">
+          <span>Log Name, Designation &amp; Profile URL</span>
+          <input type="checkbox" id="logProfiles" />
+        </label>
+        <label class="toggle-row">
+          <span>Send without a note</span>
+          <input type="checkbox" id="sendWithoutNote" />
+        </label>
+        <label class="toggle-row">
+          <span>Connect Follow-only via Profile → More</span>
+          <input type="checkbox" id="connectViaProfileMore" />
+        </label>
+        <label class="toggle-row">
+          <span>Fetch past roles for Ex column from profile</span>
+          <input type="checkbox" id="fetchExRoles" />
+        </label>
+        <div id="noteTemplateWrap" hidden>
+          <label class="field-label" for="noteTemplate">Note template (<code>{firstName}</code> supported)</label>
+          <textarea id="noteTemplate" rows="2" maxlength="300"></textarea>
+        </div>
+        <label class="toggle-row">
+          <span>Dry Run (preview &amp; log matches only)</span>
+          <input type="checkbox" id="dryRun" />
+        </label>
+        <label class="toggle-row">
+          <span>Skip profiles already logged as Sent</span>
+          <input type="checkbox" id="skipDuplicates" />
+        </label>
+        <label class="toggle-row">
+          <span>Auto-go to next page</span>
+          <input type="checkbox" id="autoNextPage" />
+        </label>
+      </div>
+
+      <div class="card grid-2">
+        <div>
+          <label class="field-label" for="maxRequests">Max per run</label>
+          <input type="number" id="maxRequests" min="1" max="50" />
+        </div>
+        <div>
+          <label class="field-label" for="maxPages">Max pages</label>
+          <input type="number" id="maxPages" min="1" max="20" />
+        </div>
+        <div>
+          <label class="field-label" for="minDelaySec">Min delay (s)</label>
+          <input type="number" id="minDelaySec" min="3" max="60" />
+        </div>
+        <div>
+          <label class="field-label" for="maxDelaySec">Max delay (s)</label>
+          <input type="number" id="maxDelaySec" min="4" max="90" />
+        </div>
+      </div>
+
+      <div class="actions">
+        <button id="btnStart" class="btn btn-primary">Start</button>
+        <button id="btnPause" class="btn btn-secondary" disabled>Pause</button>
+        <button id="btnStop" class="btn btn-danger" disabled>Stop</button>
+      </div>
+
+      <button id="btnPreviewPage" class="btn btn-outline full">Preview matches on current page</button>
+      <div id="previewBox" class="preview-box" hidden></div>
+    </section>
+
+    <!-- LOG TAB -->
+    <section id="tab-log" class="panel">
+      <div class="log-toolbar">
+        <input type="search" id="logSearch" placeholder="Search name, designation, status…" />
+      </div>
+      <div id="logFilters" class="filter-chips" role="group" aria-label="Filter logged profiles">
+        <button class="chip active" data-filter="all">All <span id="fcAll">0</span></button>
+        <button class="chip" data-filter="connected">Connected <span id="fcConnected">0</span></button>
+        <button class="chip" data-filter="follow">Follow <span id="fcFollow">0</span></button>
+        <button class="chip" data-filter="dryrun">Dry Run <span id="fcDryRun">0</span></button>
+        <button class="chip" data-filter="other">Other <span id="fcOther">0</span></button>
+      </div>
+      <div class="log-actions">
+        <button id="btnExportCsv" class="btn btn-secondary btn-sm">Export CSV</button>
+        <button id="btnCopyTsv" class="btn btn-secondary btn-sm">Copy for Sheets</button>
+        <button id="btnSyncSheet" class="btn btn-primary btn-sm">Sync to Sheet</button>
+        <button id="btnClearLog" class="btn btn-danger-outline btn-sm">Clear</button>
+      </div>
+      <div id="logFeedback" class="mini-feedback" hidden></div>
+      <div id="logList" class="log-list"></div>
+    </section>
+
+    <!-- SHEET & RULES TAB -->
+    <section id="tab-sheet" class="panel">
+      <div class="card">
+        <h2 class="section-title">Google Sheet Saving</h2>
+        <label class="field-label" for="sheetUrl">Google Sheet Link (saved here for 1-click access)</label>
+        <div class="input-row">
+          <input type="url" id="sheetUrl" placeholder="https://docs.google.com/spreadsheets/d/..." />
+          <button id="btnOpenSheet" class="btn btn-secondary btn-sm">Open ↗</button>
+        </div>
+
+        <label class="field-label mt" for="appsScriptUrl">Apps Script Web App URL (optional live auto-append)</label>
+        <input type="url" id="appsScriptUrl" placeholder="https://script.google.com/macros/s/.../exec" />
+        <label class="toggle-row mt-sm">
+          <span>Auto-save each logged profile to Google Sheet</span>
+          <input type="checkbox" id="autoSyncToSheet" />
+        </label>
+        <div class="btn-row mt-sm">
+          <button id="btnTestWebhook" class="btn btn-secondary btn-sm">Test Sheet Sync</button>
+          <span id="webhookStatus" class="inline-status"></span>
+        </div>
+        <p class="hint">
+          Paste <code>google-apps-script/Code.gs</code> into your Sheet's
+          <strong>Extensions → Apps Script</strong>, deploy as a Web App, and paste its URL above.
+          Without it, you can still click <strong>Copy for Sheets</strong> or <strong>Export CSV</strong>.
+        </p>
+      </div>
+
+      <div class="card">
+        <h2 class="section-title">Target Company</h2>
+        <input type="text" id="targetCompany" placeholder="e.g. Flipkart, Amazon, or company URL" />
+        <label class="toggle-row mt-sm">
+          <span>Require headline to mention company (general search only)</span>
+          <input type="checkbox" id="requireTargetCompanyMatch" />
+        </label>
+      </div>
+
+      <div class="card">
+        <h2 class="section-title">Who to Connect With</h2>
+        <div id="categoryChecks" class="check-list"></div>
+
+        <label class="field-label mt" for="customIncludeKeywords">Extra include keywords (comma-separated)</label>
+        <input type="text" id="customIncludeKeywords" placeholder="e.g. hiring manager, engineering head" />
+
+        <label class="field-label mt" for="excludeKeywords">Exclude keywords (skipped strictly)</label>
+        <textarea id="excludeKeywords" rows="3"></textarea>
+      </div>
+
+      <div class="card">
+        <label class="toggle-row">
+          <span>Show floating status box on LinkedIn</span>
+          <input type="checkbox" id="showOverlay" />
+        </label>
+      </div>
+
+      <div class="actions">
+        <button id="btnSaveSettings" class="btn btn-primary">Save Settings</button>
+        <button id="btnResetSettings" class="btn btn-outline">Reset Defaults</button>
+      </div>
+      <div id="saveFeedback" class="mini-feedback" hidden></div>
+    </section>
+  </div>
+
+  <script src="shared/defaults.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
