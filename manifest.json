@@ -1,0 +1,71 @@
+{
+  "manifest_version": 3,
+  "name": "LinkedIn Referral Connector & Sheet Logger",
+  "version": "1.6.0",
+  "description": "Assist LinkedIn referral networking: filter by HR/Manager/Lead/Director/Senior+ roles, skip interns, log to Google Sheet, and prepare PDF-based personalized referral DMs via Gemini.",
+  "permissions": [
+    "storage",
+    "activeTab",
+    "scripting",
+    "downloads",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://www.linkedin.com/*",
+    "https://*.licdn.com/*",
+    "https://gemini.google.com/*",
+    "https://script.google.com/*",
+    "https://script.googleusercontent.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "LinkedIn Referral Connector",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.linkedin.com/search/results/people/*",
+        "https://www.linkedin.com/search/results/companies/*",
+        "https://www.linkedin.com/company/*",
+        "https://www.linkedin.com/in/*"
+      ],
+      "js": [
+        "shared/defaults.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.linkedin.com/in/*",
+        "https://www.linkedin.com/messaging/*"
+      ],
+      "js": [
+        "linkedin_dm.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "gemini_content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

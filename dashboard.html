@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Referral Queue — LinkedIn Referral Connector</title>
+  <link rel="stylesheet" href="dashboard.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">in+</div>
+        <div>
+          <h1>Referral Message Queue</h1>
+          <p class="subtitle">Connected → Wait 3h → Save Profile PDF → Gemini Skill → Pre-fill DM + Resume</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btnOpenSheet" class="btn btn-ghost" hidden>Open Sheet ↗</button>
+        <button id="btnRefresh" class="btn btn-primary">Refresh Queue</button>
+      </div>
+    </header>
+
+    <div id="liveBanner" class="live-banner" hidden>
+      <div class="live-dot" id="liveDot"></div>
+      <div class="live-content">
+        <strong id="liveStep">Idle</strong>
+        <span id="liveMsg"></span>
+      </div>
+      <button id="btnClearBanner" class="btn-icon" title="Dismiss">×</button>
+    </div>
+
+    <div class="stats-bar">
+      <div class="stat-card due">
+        <span class="stat-num" id="countDue">0</span>
+        <span class="stat-lbl">Due Now (≥ <span id="lblDelayHours">3</span>h)</span>
+      </div>
+      <div class="stat-card waiting">
+        <span class="stat-num" id="countWaiting">0</span>
+        <span class="stat-lbl">Countdown</span>
+      </div>
+      <div class="stat-card done">
+        <span class="stat-num" id="countDone">0</span>
+        <span class="stat-lbl">Sent / Skipped</span>
+      </div>
+      <div class="stat-card status-check">
+        <span class="check-badge" id="badgeFileAccess">Checking…</span>
+        <span class="stat-lbl">Local PDF Access</span>
+      </div>
+      <div class="stat-card status-check">
+        <span class="check-badge" id="badgeResume">No Resume</span>
+        <span class="stat-lbl">Resume PDF</span>
+      </div>
+    </div>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="queue">Queue</button>
+      <button class="tab" data-tab="setup">Setup (Gemini &amp; Resume)</button>
+    </nav>
+
+    <!-- QUEUE TAB -->
+    <main id="tab-queue" class="panel active">
+      <div id="setupWarning" class="alert warn" hidden></div>
+      <div id="queueError" class="alert error" hidden></div>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>Ready to Message (Due Now)</h2>
+          <button id="btnRunNext" class="btn btn-primary btn-sm">Run Next Due</button>
+        </div>
+        <div id="listDue" class="card-list">
+          <div class="empty">Click <strong>Refresh Queue</strong> to load connected contacts from your Google Sheet.</div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>Waiting (3-Hour Countdown)</h2>
+        </div>
+        <div id="listWaiting" class="card-list">
+          <div class="empty">No contacts currently counting down.</div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2>Completed (Sent / Skipped)</h2>
+        </div>
+        <div id="listDone" class="card-list">
+          <div class="empty">No completed referral DMs yet.</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- SETUP TAB -->
+    <main id="tab-setup" class="panel">
+      <div class="setup-grid">
+        <div class="card">
+          <h3>1. Unified Profiles Folder &amp; Local PDF Access</h3>
+          <p class="desc">
+            Downloaded profile PDFs are automatically named <code>Name - Company.pdf</code>. By default Chrome saves them to <code>Downloads\Profiles\</code>. Pick <code>linkedin-referral-connector\Profiles</code> once below to save straight into the extension folder (or pick a Google Drive-synced folder).
+          </p>
+          <div class="row-actions">
+            <button id="btnPickProfilesDir" class="btn btn-primary btn-sm">Choose Profiles Folder</button>
+            <button id="btnReconnectProfilesDir" class="btn btn-secondary btn-sm" hidden>Reconnect Folder</button>
+            <button id="btnClearProfilesDir" class="btn btn-danger-outline btn-sm" hidden>Use Default Downloads\Profiles</button>
+          </div>
+          <div id="profilesDirInfo" class="inline-note mt-sm">Default: Chrome Downloads\Profiles\&lt;Name - Company&gt;.pdf</div>
+          <hr class="divider" />
+          <p class="desc">
+            Also turn ON Chrome's local file access toggle so the extension can read downloaded PDFs before uploading them to Gemini:
+          </p>
+          <ol class="steps">
+            <li>Open <code>chrome://extensions</code> in a new tab.</li>
+            <li>Click <strong>Details</strong> under <strong>LinkedIn Referral Connector &amp; Sheet Logger</strong>.</li>
+            <li>Turn ON <strong>Allow access to file URLs</strong>.</li>
+          </ol>
+          <div class="row-actions">
+            <button id="btnRecheckFileAccess" class="btn btn-secondary btn-sm">Re-check Permission</button>
+            <span id="fileAccessText" class="inline-note"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>2. Your Resume PDF (Attached to LinkedIn DM)</h3>
+          <p class="desc">
+            Saved locally inside Chrome storage on this PC. When a draft is ready, it gets attached to the LinkedIn chat so you can review and click Send once.
+          </p>
+          <input type="file" id="resumeInput" accept="application/pdf,.pdf" />
+          <div id="resumeInfo" class="file-pill" hidden></div>
+          <div class="row-actions mt">
+            <button id="btnClearResume" class="btn btn-danger-outline btn-sm" hidden>Remove Resume</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>3. Gemini Notebook, Model &amp; Delay Settings</h3>
+          <label class="field-label" for="delayHours">Wait after connection accepted (hours)</label>
+          <input type="number" id="delayHours" min="0" max="72" step="0.5" />
+
+          <label class="field-label mt" for="notebookName">Gemini Notebook Name</label>
+          <input type="text" id="notebookName" placeholder="Referrals !" />
+
+          <label class="field-label mt" for="notebookUrl">Gemini Notebook URL</label>
+          <input type="url" id="notebookUrl" placeholder="https://gemini.google.com/notebook/..." />
+          <p class="hint">
+            Opens this Notebook first, then finds/creates a chat named after the contact's company under <strong>Past chats</strong>.
+          </p>
+
+          <div class="field-row mt">
+            <div>
+              <label class="field-label" for="modelName">Model</label>
+              <input type="text" id="modelName" placeholder="Neon" />
+            </div>
+            <div>
+              <label class="field-label" for="thinkingLevel">Thinking Level</label>
+              <select id="thinkingLevel">
+                <option value="High">High</option>
+                <option value="Medium">Medium</option>
+                <option value="Low">Low</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="field-label mt" for="gemName">Gemini Skill Name (invoked via @-mention)</label>
+          <input type="text" id="gemName" placeholder="linkedin-outreach-drafter" />
+
+          <label class="field-label mt" for="geminiPrompt">Prompt sent with the Profile PDF (optional)</label>
+          <textarea id="geminiPrompt" rows="3" placeholder="Leave blank to send only the PDF + @linkedin-outreach-drafter skill chip (no extra prompt text)."></textarea>
+
+          <div class="row-actions mt">
+            <button id="btnSaveDmSettings" class="btn btn-primary">Save Settings</button>
+            <span id="saveMsg" class="inline-note ok" hidden>Saved!</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>4. Connected Google Sheet (from Extension Settings)</h3>
+          <p class="desc">Configured in the popup's <strong>Sheet &amp; Rules</strong> tab:</p>
+          <div class="kv"><strong>Sheet Link:</strong> <span id="cfgSheetUrl">—</span></div>
+          <div class="kv mt-sm"><strong>Apps Script URL:</strong> <span id="cfgAppsScriptUrl">—</span></div>
+          <p class="hint mt">
+            After updating <code>google-apps-script/Code.gs</code>, deploy a <strong>New version</strong> in Apps Script so <code>listDue</code> and <code>updateDm</code> are live.
+          </p>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="dashboard.js"></script>
+</body>
+</html>

@@ -1,0 +1,1497 @@
+importScripts("shared/defaults.js");
+
+const LOG_KEY = "lrc_logs";
+const RUN_STATE_KEY = "lrc_run_state";
+const PENDING_FLOW_KEY = "lrc_pending_flow";
+const SLUG_CACHE_KEY = "lrc_company_slug_cache";
+const DM_STATE_KEY = "lrc_dm_state";
+const DM_SETTINGS_KEY = "lrc_dm_settings";
+const RESUME_KEY = "lrc_resume_pdf";
+
+const DEFAULT_DM_SETTINGS = {
+  delayHours: 3,
+  notebookName: "Referrals !",
+  notebookUrl: "https://gemini.google.com/notebook/f6ba3fa4-846d-4819-9c8c-688592d57a09",
+  modelName: "Neon",
+  thinkingLevel: "High",
+  gemUrl: "",
+  gemName: "linkedin-outreach-drafter",
+  geminiPrompt: ""
+};
+
+let pendingPdfRename = null;
+
+function sanitizeFilenamePart(str) {
+  return String(str || "")
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[.\s]+|[.\s]+$/g, "")
+    .trim();
+}
+
+function buildProfilePdfFilename(name, company) {
+  const cleanedName = sanitizeFilenamePart(globalThis.LRC.cleanPersonName(name || ""));
+  const cleanedCompany = sanitizeFilenamePart(globalThis.LRC.extractCompanyName(company || ""));
+  let stem = "";
+  if (cleanedName && cleanedCompany) {
+    stem = `${cleanedName} - ${cleanedCompany}`;
+  } else if (cleanedName) {
+    stem = cleanedName;
+  } else if (cleanedCompany) {
+    stem = `Profile - ${cleanedCompany}`;
+  } else {
+    stem = "Profile";
+  }
+  stem = stem.slice(0, 120).replace(/[.\s]+$/g, "").trim() || "Profile";
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem)) {
+    stem = `${stem} Profile`;
+  }
+  return `${stem}.pdf`;
+}
+
+if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
+  chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    if (!pendingPdfRename || Date.now() > pendingPdfRename.expiresAt) {
+      pendingPdfRename = null;
+      return;
+    }
+    if (item && chrome.runtime && item.byExtensionId === chrome.runtime.id) {
+      return;
+    }
+    const urlStr = String((item && (item.finalUrl || item.url)) || "");
+    const nameStr = String((item && item.filename) || "");
+    const mimeStr = String((item && item.mime) || "");
+    const isPdf =
+      /\.pdf$/i.test(nameStr) ||
+      /pdf/i.test(mimeStr) ||
+      /\.pdf([?#]|$)/i.test(urlStr) ||
+      /x-ambry-um-filename=[^&]*\.pdf/i.test(urlStr);
+    const isAmbryNonImage = /linkedin\.com\/ambry\//i.test(urlStr) && !/^image\//i.test(mimeStr);
+    if (!isPdf && !isAmbryNonImage) {
+      return;
+    }
+    const targetName = pendingPdfRename.filename;
+    pendingPdfRename = null;
+    suggest({ filename: `Profiles/${targetName}`, conflictAction: "uniquify" });
+  });
+}
+
+function isCompanySearchUrl(url) {
+  return (
+    typeof url === "string" &&
+    /^https:\/\/www\.linkedin\.com\/search\/results\/companies/i.test(url)
+  );
+}
+
+function isPeopleTargetUrl(url) {
+  return (
+    typeof url === "string" &&
+    (/^https:\/\/www\.linkedin\.com\/company\/[^/]+\/people/i.test(url) ||
+      /^https:\/\/www\.linkedin\.com\/search\/results\/people/i.test(url))
+  );
+}
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function setFlowStatus(status, message, blocker = null) {
+  const next = {
+    status,
+    message,
+    sent: 0,
+    matched: 0,
+    skipped: 0,
+    internsSkipped: 0,
+    page: 1,
+    pagesProcessed: 0,
+    blocker,
+    updatedAt: new Date().toISOString()
+  };
+  await chrome.storage.local.set({ [RUN_STATE_KEY]: next });
+  if (status === "running") {
+    chrome.action.setBadgeText({ text: "…" });
+    chrome.action.setBadgeBackgroundColor({ color: "#0a66c2" });
+  } else if (status === "blocked") {
+    chrome.action.setBadgeText({ text: "!" });
+    chrome.action.setBadgeBackgroundColor({ color: "#dc2626" });
+  } else if (status === "stopped") {
+    chrome.action.setBadgeText({ text: "" });
+  }
+}
+
+async function ensureInjected(tabId) {
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: "PING" });
+    return true;
+  } catch {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ["shared/defaults.js", "content.js"]
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function handleFindCompanyStage(tabId, flow) {
+  await setFlowStatus("running", `Looking up "${flow.targetCompany}" company profile…`);
+
+  let result = null;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    await delay(attempt === 0 ? 1200 : 750);
+    // Stop if the pending flow was cancelled or replaced
+    const check = await chrome.storage.local.get([PENDING_FLOW_KEY]);
+    if (!check[PENDING_FLOW_KEY] || check[PENDING_FLOW_KEY].tabId !== tabId || check[PENDING_FLOW_KEY].stage !== "find_company") {
+      return;
+    }
+    const ok = await ensureInjected(tabId);
+    if (!ok) continue;
+    try {
+      result = await chrome.tabs.sendMessage(tabId, {
+        type: "FIND_COMPANY_URL",
+        targetCompany: flow.targetCompany
+      });
+    } catch {
+      continue;
+    }
+    if (result && (result.ok || result.blocked)) break;
+  }
+
+  if (!result || !result.ok) {
+    await chrome.storage.local.remove([PENDING_FLOW_KEY]);
+    if (result && result.blocked) {
+      await setFlowStatus("blocked", result.error, result.error);
+    } else {
+      await setFlowStatus(
+        "stopped",
+        (result && result.error) || `Could not find LinkedIn company page for "${flow.targetCompany}".`
+      );
+    }
+    return;
+  }
+
+  // Cache resolved company slug so future runs jump directly to /company/<slug>/people/
+  const normKey = globalThis.LRC.normalizeText(flow.targetCompany);
+  const cacheData = await chrome.storage.local.get([SLUG_CACHE_KEY]);
+  const slugCache = cacheData[SLUG_CACHE_KEY] || {};
+  if (normKey && result.slug) {
+    slugCache[normKey] = result.slug;
+    await chrome.storage.local.set({ [SLUG_CACHE_KEY]: slugCache });
+  }
+
+  await setFlowStatus("running", `Opening ${result.name || flow.targetCompany} → People…`);
+  await chrome.storage.local.set({
+    [PENDING_FLOW_KEY]: {
+      ...flow,
+      stage: flow.autoStart ? "run_people" : "done",
+      targetSlug: result.slug,
+      expiresAt: Date.now() + 90000
+    }
+  });
+  chrome.tabs.update(tabId, { url: result.peopleUrl, active: true });
+}
+
+async function handleRunPeopleStage(tabId, flow) {
+  await setFlowStatus("running", `Waiting for ${flow.targetCompany} employees to load…`);
+
+  let ready = false;
+  for (let attempt = 0; attempt < 14; attempt++) {
+    await delay(attempt === 0 ? 1500 : 800);
+    const check = await chrome.storage.local.get([PENDING_FLOW_KEY]);
+    if (!check[PENDING_FLOW_KEY] || check[PENDING_FLOW_KEY].tabId !== tabId) {
+      return;
+    }
+    const ok = await ensureInjected(tabId);
+    if (!ok) continue;
+    try {
+      const ping = await chrome.tabs.sendMessage(tabId, { type: "PING" });
+      if (ping && ping.cardCount > 0) {
+        ready = true;
+        break;
+      }
+    } catch {}
+  }
+
+  await chrome.storage.local.remove([PENDING_FLOW_KEY]);
+
+  if (!ready) {
+    // Still attempt START_RUN once so content.js can report login/verification blocker if any
+    await ensureInjected(tabId);
+  }
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: "START_RUN" });
+  } catch (err) {
+    await setFlowStatus("stopped", `Could not start on People tab: ${err.message || "Reload the tab and retry."}`);
+  }
+}
+
+let inFlightKey = "";
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status !== "complete") return;
+  chrome.storage.local.get([PENDING_FLOW_KEY], async (data) => {
+    const flow = data[PENDING_FLOW_KEY];
+    if (!flow || flow.tabId !== tabId) return;
+    if (Date.now() > (flow.expiresAt || 0)) {
+      chrome.storage.local.remove([PENDING_FLOW_KEY]);
+      return;
+    }
+    const url = (tab && tab.url) || "";
+    const key = `${tabId}:${flow.stage}`;
+    if (inFlightKey === key) return;
+
+    if (flow.stage === "find_company" && isCompanySearchUrl(url)) {
+      inFlightKey = key;
+      try {
+        await handleFindCompanyStage(tabId, flow);
+      } finally {
+        if (inFlightKey === key) inFlightKey = "";
+      }
+    } else if (flow.stage === "run_people" && isPeopleTargetUrl(url)) {
+      inFlightKey = key;
+      try {
+        await handleRunPeopleStage(tabId, flow);
+      } finally {
+        if (inFlightKey === key) inFlightKey = "";
+      }
+    } else if (flow.stage === "done" && isPeopleTargetUrl(url)) {
+      chrome.storage.local.remove([PENDING_FLOW_KEY]);
+      await setFlowStatus("idle", `Opened ${flow.targetCompany} People tab.`);
+    }
+  });
+});
+
+async function connectViaProfileMoreTab(profileUrl, name, settings) {
+  let tempTab = null;
+  let shouldKeepOpen = false;
+  try {
+    tempTab = await chrome.tabs.create({ url: profileUrl, active: false });
+    if (!tempTab || !tempTab.id) {
+      return { outcome: "tab_create_failed" };
+    }
+    const tabId = tempTab.id;
+
+    // Wait for page load complete (up to 15s)
+    await new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          chrome.tabs.onUpdated.removeListener(onUpd);
+          resolve();
+        }
+      }, 15000);
+      const onUpd = (id, info) => {
+        if (id === tabId && info.status === "complete" && !settled) {
+          settled = true;
+          clearTimeout(timer);
+          chrome.tabs.onUpdated.removeListener(onUpd);
+          resolve();
+        }
+      };
+      chrome.tabs.onUpdated.addListener(onUpd);
+    });
+
+    // Retry while profile top-card buttons hydrate
+    let lastRes = { outcome: "profile_loading" };
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await delay(attempt === 0 ? 1500 : 900);
+      const ok = await ensureInjected(tabId);
+      if (!ok) continue;
+      try {
+        lastRes = await chrome.tabs.sendMessage(tabId, {
+          type: "CONNECT_FROM_PROFILE_PAGE",
+          name,
+          settings
+        });
+      } catch (err) {
+        lastRes = { outcome: "error", reason: err.message };
+        continue;
+      }
+      if (!lastRes || (lastRes.outcome !== "profile_loading" && lastRes.outcome !== "profile_card_missing")) {
+        break;
+      }
+    }
+
+    if (lastRes && lastRes.outcome === "blocked") {
+      // Surface the verification/login tab so the user can see and resolve it manually
+      shouldKeepOpen = true;
+      try {
+        await chrome.tabs.update(tabId, { active: true });
+      } catch {}
+    }
+
+    return lastRes || { outcome: "no_connect_option" };
+  } catch (err) {
+    return { outcome: "error", reason: err.message };
+  } finally {
+    if (tempTab && tempTab.id && !shouldKeepOpen) {
+      try {
+        await chrome.tabs.remove(tempTab.id);
+      } catch {}
+    }
+  }
+}
+
+async function fetchProfileExperienceTab(profileUrl, targetCompany) {
+  let tempTab = null;
+  let shouldKeepOpen = false;
+  try {
+    tempTab = await chrome.tabs.create({ url: profileUrl, active: false });
+    if (!tempTab || !tempTab.id) {
+      return { ok: false, error: "tab_create_failed" };
+    }
+    const tabId = tempTab.id;
+
+    await new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          chrome.tabs.onUpdated.removeListener(onUpd);
+          resolve();
+        }
+      }, 15000);
+      const onUpd = (id, info) => {
+        if (id === tabId && info.status === "complete" && !settled) {
+          settled = true;
+          clearTimeout(timer);
+          chrome.tabs.onUpdated.removeListener(onUpd);
+          resolve();
+        }
+      };
+      chrome.tabs.onUpdated.addListener(onUpd);
+    });
+
+    let lastRes = { ok: false, loading: true, exFormatted: "" };
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await delay(attempt === 0 ? 1500 : 800);
+      const ok = await ensureInjected(tabId);
+      if (!ok) continue;
+      try {
+        lastRes = await chrome.tabs.sendMessage(tabId, {
+          type: "GET_PROFILE_EXPERIENCE",
+          targetCompany
+        });
+      } catch (err) {
+        lastRes = { ok: false, error: err.message };
+        continue;
+      }
+      if (!lastRes || !lastRes.loading) break;
+    }
+
+    if (lastRes && lastRes.blocked) {
+      shouldKeepOpen = true;
+      try {
+        await chrome.tabs.update(tabId, { active: true });
+      } catch {}
+    }
+
+    return lastRes || { ok: false, exFormatted: "" };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  } finally {
+    if (tempTab && tempTab.id && !shouldKeepOpen) {
+      try {
+        await chrome.tabs.remove(tempTab.id);
+      } catch {}
+    }
+  }
+}
+
+async function postToAppsScript(appsScriptUrl, payload) {
+  if (!globalThis.LRC.isValidAppsScriptUrl(appsScriptUrl)) {
+    return { ok: false, error: "Invalid Google Apps Script Web App URL." };
+  }
+
+  try {
+    // Use text/plain to avoid unnecessary CORS preflight while Apps Script still parses JSON body
+    const res = await fetch(appsScriptUrl.trim(), {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payload),
+      redirect: "follow"
+    });
+
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+
+    if (!res.ok) {
+      return { ok: false, error: `HTTP ${res.status}: ${text.slice(0, 120)}` };
+    }
+    if (json && json.ok === false) {
+      return { ok: false, error: json.error || "Apps Script returned an error." };
+    }
+    return { ok: true, data: json || { raw: text.slice(0, 120) } };
+  } catch (err) {
+    return { ok: false, error: err.message || "Network error posting to Apps Script." };
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || !msg.type) return;
+
+  if (msg.type === "SYNC_ROW_TO_SHEET") {
+    const r = msg.row || {};
+    const company = r.company || "";
+    const split =
+      typeof r.current === "string" || typeof r.ex === "string"
+        ? {
+            current: globalThis.LRC.cleanCurrentRole(r.current || "", company),
+            ex: (r.ex || "")
+              .split(/\s*\|\s*/)
+              .map((s) => globalThis.LRC.formatExEntry(s))
+              .filter(Boolean)
+              .join(", ")
+          }
+        : globalThis.LRC.splitDesignation(r.designation || "", "", company);
+    postToAppsScript(msg.appsScriptUrl, {
+      action: "append",
+      rows: [
+        {
+          name: globalThis.LRC.cleanPersonName(r.name || ""),
+          profileUrl: r.profileUrl || "",
+          current: split.current,
+          company,
+          ex: split.ex,
+          designation: r.designation || "",
+          location: globalThis.LRC.cleanLocation(r.location || ""),
+          status: r.status || "",
+          reason: r.reason || "",
+          timestamp: r.timestamp || new Date().toISOString()
+        }
+      ]
+    }).then(sendResponse);
+    return true;
+  }
+
+  if (msg.type === "SYNC_ALL_UNSYNCED") {
+    chrome.storage.local.get([LOG_KEY], async (data) => {
+      const logs = Array.isArray(data[LOG_KEY]) ? data[LOG_KEY] : [];
+      const unsynced = logs.filter(
+        (r) => !r.sheetSynced && /^(sent|matched)/i.test(r.status || "")
+      );
+      if (unsynced.length === 0) {
+        sendResponse({ ok: true, syncedCount: 0 });
+        return;
+      }
+
+      const payloadRows = unsynced.map((r) => {
+        const company = r.company || "";
+        const split =
+          typeof r.current === "string" || typeof r.ex === "string"
+            ? {
+                current: globalThis.LRC.cleanCurrentRole(r.current || "", company),
+                ex: (r.ex || "")
+                  .split(/\s*\|\s*/)
+                  .map((s) => globalThis.LRC.formatExEntry(s))
+                  .filter(Boolean)
+                  .join(", ")
+              }
+            : globalThis.LRC.splitDesignation(r.designation || "", "", company);
+        return {
+          name: globalThis.LRC.cleanPersonName(r.name || ""),
+          profileUrl: r.profileUrl || "",
+          current: split.current,
+          company,
+          ex: split.ex,
+          designation: r.designation || "",
+          location: globalThis.LRC.cleanLocation(r.location || ""),
+          status: r.status || "",
+          reason: r.reason || "",
+          timestamp: r.timestamp || new Date().toISOString()
+        };
+      });
+
+      const res = await postToAppsScript(msg.appsScriptUrl, {
+        action: "append",
+        rows: payloadRows
+      });
+
+      if (!res.ok) {
+        sendResponse(res);
+        return;
+      }
+
+      const syncedIds = new Set(unsynced.map((r) => r.id));
+      const updated = logs.map((r) => (syncedIds.has(r.id) ? { ...r, sheetSynced: true } : r));
+      chrome.storage.local.set({ [LOG_KEY]: updated }, () => {
+        sendResponse({ ok: true, syncedCount: unsynced.length, data: res.data });
+      });
+    });
+    return true;
+  }
+
+  if (msg.type === "CONNECT_VIA_PROFILE_MORE") {
+    connectViaProfileMoreTab(msg.profileUrl, msg.name || "", msg.settings || {})
+      .then(sendResponse)
+      .catch((err) => sendResponse({ outcome: "error", reason: err.message }));
+    return true;
+  }
+
+  if (msg.type === "FETCH_PROFILE_EXPERIENCE") {
+    fetchProfileExperienceTab(msg.profileUrl, msg.targetCompany || "")
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "TEST_SHEET_WEBHOOK") {
+    postToAppsScript(msg.appsScriptUrl, {
+      action: "ping"
+    }).then(sendResponse);
+    return true;
+  }
+
+  if (msg.type === "OPEN_COMPANY_SEARCH") {
+    const rawTarget = (msg.targetCompany || "Flipkart").trim();
+    const companyName = globalThis.LRC.extractCompanyName(rawTarget) || rawTarget;
+    const autoStart = Boolean(msg.autoStart);
+    const reuseTabId = msg.reuseTabId || null;
+
+    chrome.storage.local.get([SLUG_CACHE_KEY], (cacheData) => {
+      const slugCache = cacheData[SLUG_CACHE_KEY] || {};
+      const normKey = globalThis.LRC.normalizeText(rawTarget);
+      const knownSlug =
+        globalThis.LRC.parseLinkedInCompanySlug(rawTarget) ||
+        slugCache[normKey] ||
+        globalThis.LRC.KNOWN_COMPANY_SLUGS[normKey] ||
+        "";
+
+      const targetUrl = knownSlug
+        ? globalThis.LRC.buildCompanyPeopleUrl(knownSlug)
+        : globalThis.LRC.buildLinkedInCompanySearchUrl(companyName);
+      const initialStage = knownSlug ? (autoStart ? "run_people" : "done") : "find_company";
+
+      const handleTab = (tab) => {
+        if (!tab || !tab.id) {
+          sendResponse({ ok: false, error: "Could not open LinkedIn tab." });
+          return;
+        }
+        const flow = {
+          tabId: tab.id,
+          stage: initialStage,
+          targetCompany: companyName,
+          targetSlug: knownSlug || null,
+          autoStart,
+          expiresAt: Date.now() + 90000
+        };
+        if (autoStart || initialStage === "find_company") {
+          chrome.storage.local.set({ [PENDING_FLOW_KEY]: flow }, () => {
+            sendResponse({ ok: true, tabId: tab.id, url: targetUrl, stage: initialStage, knownSlug });
+          });
+        } else {
+          chrome.storage.local.remove([PENDING_FLOW_KEY], () => {
+            sendResponse({ ok: true, tabId: tab.id, url: targetUrl, stage: "done", knownSlug });
+          });
+        }
+      };
+
+      if (reuseTabId) {
+        chrome.tabs.update(reuseTabId, { url: targetUrl, active: true }, handleTab);
+      } else {
+        chrome.tabs.create({ url: targetUrl, active: true }, handleTab);
+      }
+    });
+    return true;
+  }
+
+  if (msg.type === "CANCEL_PENDING_FLOW") {
+    chrome.storage.local.remove([PENDING_FLOW_KEY], () => {
+      sendResponse({ ok: true });
+    });
+    return true;
+  }
+
+  if (msg.type === "RUN_STATE_UPDATED" && msg.state) {
+    const s = msg.state;
+    if (s.status === "running") {
+      chrome.action.setBadgeText({ text: String(s.sent || 0) });
+      chrome.action.setBadgeBackgroundColor({ color: "#0a66c2" });
+    } else if (s.status === "blocked") {
+      chrome.action.setBadgeText({ text: "!" });
+      chrome.action.setBadgeBackgroundColor({ color: "#dc2626" });
+    } else if (s.status === "paused") {
+      chrome.action.setBadgeText({ text: "II" });
+      chrome.action.setBadgeBackgroundColor({ color: "#d97706" });
+    } else if (s.status === "completed") {
+      chrome.action.setBadgeText({ text: "✓" });
+      chrome.action.setBadgeBackgroundColor({ color: "#16a34a" });
+    } else {
+      chrome.action.setBadgeText({ text: "" });
+    }
+  }
+
+  // ---------- Referral DM Pipeline (PDF -> Gemini UI -> Pre-fill + Resume) ----------
+
+  if (msg.type === "OPEN_DASHBOARD") {
+    const dashUrl = chrome.runtime.getURL("dashboard.html");
+    chrome.tabs.query({ url: dashUrl }, (tabs) => {
+      if (tabs && tabs.length > 0) {
+        chrome.tabs.update(tabs[0].id, { active: true });
+        sendResponse({ ok: true, tabId: tabs[0].id });
+      } else {
+        chrome.tabs.create({ url: dashUrl, active: true }, (tab) => {
+          sendResponse({ ok: true, tabId: tab && tab.id });
+        });
+      }
+    });
+    return true;
+  }
+
+  if (msg.type === "CHECK_FILE_ACCESS") {
+    if (chrome.extension && chrome.extension.isAllowedFileSchemeAccess) {
+      chrome.extension.isAllowedFileSchemeAccess((allowed) => {
+        sendResponse({ ok: true, allowed: Boolean(allowed) });
+      });
+    } else {
+      sendResponse({ ok: true, allowed: false });
+    }
+    return true;
+  }
+
+  if (msg.type === "FETCH_DM_QUEUE") {
+    postToAppsScript(msg.appsScriptUrl, {
+      action: "listDue",
+      delayHours: Number(msg.delayHours ?? 3)
+    }).then(sendResponse);
+    return true;
+  }
+
+  if (msg.type === "UPDATE_DM_ROW") {
+    postToAppsScript(msg.appsScriptUrl, {
+      action: "updateDm",
+      profileUrl: msg.profileUrl || "",
+      dmStatus: msg.dmStatus,
+      dmSentAt: msg.dmSentAt,
+      draftMessage: msg.draftMessage,
+      profilePdf: msg.profilePdf
+    }).then(sendResponse);
+    return true;
+  }
+
+  if (msg.type === "PREFILL_ONLY") {
+    prefillOnlyOnLinkedIn(msg)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "RUN_REFERRAL_PIPELINE") {
+    runReferralPipeline(msg)
+      .then(sendResponse)
+      .catch(async (err) => {
+        await setDmState({
+          status: "error",
+          step: "Error",
+          message: err.message || String(err),
+          profileUrl: msg.profileUrl || "",
+          name: msg.name || ""
+        });
+        sendResponse({ ok: false, error: err.message || String(err) });
+      });
+    return true;
+  }
+});
+
+async function setDmState(patch) {
+  const prevData = await chrome.storage.local.get([DM_STATE_KEY]);
+  const next = {
+    ...(prevData[DM_STATE_KEY] || {}),
+    ...patch,
+    updatedAt: new Date().toISOString()
+  };
+  await chrome.storage.local.set({ [DM_STATE_KEY]: next });
+  return next;
+}
+
+function waitForTabComplete(tabId, timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        chrome.tabs.onUpdated.removeListener(onUpd);
+        resolve(false);
+      }
+    }, timeoutMs);
+    const onUpd = (id, info) => {
+      if (id === tabId && info.status === "complete" && !settled) {
+        settled = true;
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(onUpd);
+        resolve(true);
+      }
+    };
+    chrome.tabs.onUpdated.addListener(onUpd);
+  });
+}
+
+async function ensureDmScript(tabId, pingType, file) {
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: pingType });
+    return true;
+  } catch {
+    try {
+      await chrome.scripting.executeScript({ target: { tabId }, files: [file] });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function waitForPdfDownloadOrAmbry(startedAtMs, timeoutMs = 35000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.downloads.onChanged.removeListener(onChanged);
+      chrome.downloads.onCreated.removeListener(onCreated);
+      chrome.tabs.onUpdated.removeListener(onTabUpdated);
+      chrome.tabs.onCreated.removeListener(onTabCreated);
+      resolve(res);
+    };
+
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: "Timed out waiting for LinkedIn Profile PDF (download or /ambry/ tab)." });
+    }, timeoutMs);
+
+    const trackedIds = new Set();
+
+    const inspectAmbryTab = (tabId, url) => {
+      if (!url || !/^https:\/\/www\.linkedin\.com\/ambry\//i.test(url)) return;
+      const nameMatch = url.match(/[?&]x-ambry-um-filename=([^&]+)/i);
+      const filename = nameMatch ? decodeURIComponent(nameMatch[1]) : "Profile.pdf";
+      finish({ ok: true, mode: "ambry", ambryUrl: url, tabId, filename });
+    };
+
+    const onTabCreated = (tab) => {
+      if (!tab) return;
+      const candidate = tab.pendingUrl || tab.url || "";
+      inspectAmbryTab(tab.id, candidate);
+    };
+
+    const onTabUpdated = (tabId, changeInfo, tab) => {
+      const candidate = (changeInfo && changeInfo.url) || (tab && tab.url) || "";
+      inspectAmbryTab(tabId, candidate);
+    };
+
+    const inspectCompleted = (downloadId) => {
+      chrome.downloads.search({ id: downloadId }, (items) => {
+        const item = items && items[0];
+        if (!item) return;
+        const fname = item.filename || "";
+        const isPdf = /\.pdf$/i.test(fname) || /pdf/i.test(item.mime || "");
+        if (!isPdf) return;
+        if (item.state === "complete") {
+          finish({
+            ok: true,
+            mode: "download",
+            id: item.id,
+            filename: fname,
+            url: item.url || "",
+            finalUrl: item.finalUrl || ""
+          });
+        } else if (item.state === "interrupted") {
+          finish({ ok: false, error: `PDF download interrupted (${item.error || "unknown"}).` });
+        }
+      });
+    };
+
+    const onCreated = (item) => {
+      if (!item || !item.id) return;
+      if (chrome.runtime && item.byExtensionId === chrome.runtime.id) return;
+      const startTime = item.startTime ? Date.parse(item.startTime) : Date.now();
+      if (startTime + 2000 < startedAtMs) return;
+      const isPdf = /\.pdf$/i.test(item.filename || "") || /pdf/i.test(item.mime || "") || /linkedin.*(ambry|pdf)/i.test(item.url || "");
+      if (isPdf) {
+        trackedIds.add(item.id);
+        if (item.state === "complete") {
+          inspectCompleted(item.id);
+        }
+      }
+    };
+
+    const onChanged = (delta) => {
+      if (!delta || !delta.id) return;
+      if (!trackedIds.has(delta.id)) {
+        if (delta.state && delta.state.current === "complete") {
+          chrome.downloads.search({ id: delta.id }, (items) => {
+            const item = items && items[0];
+            if (!item) return;
+            if (chrome.runtime && item.byExtensionId === chrome.runtime.id) return;
+            const startTime = item.startTime ? Date.parse(item.startTime) : 0;
+            if (startTime + 2000 < startedAtMs) return;
+            if (/\.pdf$/i.test(item.filename || "") || /pdf/i.test(item.mime || "")) {
+              finish({
+                ok: true,
+                mode: "download",
+                id: item.id,
+                filename: item.filename,
+                url: item.url || "",
+                finalUrl: item.finalUrl || ""
+              });
+            }
+          });
+        }
+        return;
+      }
+      if (delta.state && (delta.state.current === "complete" || delta.state.current === "interrupted")) {
+        inspectCompleted(delta.id);
+      }
+    };
+
+    chrome.tabs.onCreated.addListener(onTabCreated);
+    chrome.tabs.onUpdated.addListener(onTabUpdated);
+    chrome.downloads.onCreated.addListener(onCreated);
+    chrome.downloads.onChanged.addListener(onChanged);
+  });
+}
+
+async function fetchAmbryPdfAsBase64(ambryUrl, fallbackName) {
+  try {
+    const res = await fetch(ambryUrl, { credentials: "include" });
+    if (!res.ok) {
+      return { ok: false, error: `Could not fetch LinkedIn PDF from Ambry (HTTP ${res.status}).` };
+    }
+    const buf = await res.arrayBuffer();
+    if (!buf || buf.byteLength < 100) {
+      return { ok: false, error: "Downloaded LinkedIn PDF appears empty." };
+    }
+    return { ok: true, base64: arrayBufferToBase64(buf), filename: fallbackName || "Profile.pdf" };
+  } catch (err) {
+    return { ok: false, error: `Failed to fetch Ambry PDF: ${err.message}` };
+  }
+}
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function pathToFileUrl(winOrPosixPath) {
+  let p = String(winOrPosixPath || "").replace(/\\/g, "/");
+  if (!p.startsWith("/")) p = "/" + p;
+  return "file://" + encodeURI(p).replace(/#/g, "%23").replace(/\?/g, "%3F");
+}
+
+function getBasename(filePath) {
+  return String(filePath || "").split(/[\\/]/).pop() || "Profile.pdf";
+}
+
+async function readLocalPdfAsBase64(filePath, downloadUrl = "", finalUrl = "") {
+  const filename = getBasename(filePath);
+  const errors = [];
+
+  // Method A (preferred in Chrome MV3): re-fetch the downloaded HTTPS URL directly
+  // from the service worker with LinkedIn cookies (bypasses MV3's block on fetch("file://")).
+  const remoteCandidates = [finalUrl, downloadUrl].filter(
+    (u) => typeof u === "string" && /^https?:\/\//i.test(u)
+  );
+  for (const remoteUrl of Array.from(new Set(remoteCandidates))) {
+    try {
+      const res = await fetch(remoteUrl, { credentials: "include" });
+      if (res.ok) {
+        const buf = await res.arrayBuffer();
+        if (buf && buf.byteLength > 100) {
+          return { ok: true, base64: arrayBufferToBase64(buf), filename, method: "remote_url" };
+        }
+      } else {
+        errors.push(`HTTP ${res.status} on download URL`);
+      }
+    } catch (err) {
+      errors.push(`remote fetch: ${err.message}`);
+    }
+  }
+
+  // Method B: Ask the open extension dashboard page to read file:// via XMLHttpRequest
+  // (Chrome MV3 blocks file:// fetch in service workers, but allows XHR in extension pages
+  // when "Allow access to file URLs" is enabled).
+  const allowed = await new Promise((resolve) => {
+    if (chrome.extension && chrome.extension.isAllowedFileSchemeAccess) {
+      chrome.extension.isAllowedFileSchemeAccess((ok) => resolve(Boolean(ok)));
+    } else {
+      resolve(false);
+    }
+  });
+  if (!allowed) {
+    return {
+      ok: false,
+      needsFileAccess: true,
+      error: `Could not read ${filename} (${errors.join("; ") || "no remote URL"}). Enable 'Allow access to file URLs' in chrome://extensions → Details.`
+    };
+  }
+
+  const fileUrl = pathToFileUrl(filePath);
+  try {
+    const pageRes = await new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: "READ_LOCAL_PDF_VIA_PAGE", fileUrl, filename }, (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: chrome.runtime.lastError.message });
+          return;
+        }
+        resolve(resp || { ok: false, error: "No response from dashboard page." });
+      });
+    });
+    if (pageRes && pageRes.ok && pageRes.base64) {
+      return { ok: true, base64: pageRes.base64, filename, method: "page_xhr" };
+    }
+    if (pageRes && pageRes.error) errors.push(`file XHR: ${pageRes.error}`);
+  } catch (err) {
+    errors.push(`page XHR: ${err.message}`);
+  }
+
+  return {
+    ok: false,
+    error: `Failed to read ${filename} (${errors.join(" | ") || "unknown error"}). Reload the extension & Dashboard tab, then retry.`
+  };
+}
+
+function savePdfToProfilesFolder(pdfBase64, pdfFilename) {
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (!done) {
+        done = true;
+        resolve({ ok: false, reason: "timeout" });
+      }
+    }, 5000);
+    try {
+      chrome.runtime.sendMessage(
+        { type: "SAVE_PDF_TO_PROFILES_DIR", pdfBase64, filename: pdfFilename },
+        (resp) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, reason: chrome.runtime.lastError.message });
+            return;
+          }
+          resolve(resp || { ok: false, reason: "no_response" });
+        }
+      );
+    } catch (err) {
+      if (!done) {
+        done = true;
+        clearTimeout(timer);
+        resolve({ ok: false, reason: err.message });
+      }
+    }
+  });
+}
+
+function downloadRenamedPdfFallback(url, pdfFilename) {
+  return new Promise((resolve) => {
+    if (!chrome.downloads || !chrome.downloads.download || !url) {
+      resolve({ ok: false, reason: "no_download_api_or_url" });
+      return;
+    }
+    chrome.downloads.download(
+      {
+        url,
+        filename: `Profiles/${pdfFilename}`,
+        saveAs: false,
+        conflictAction: "uniquify"
+      },
+      (downloadId) => {
+        if (chrome.runtime.lastError || !downloadId) {
+          resolve({
+            ok: false,
+            reason: (chrome.runtime.lastError && chrome.runtime.lastError.message) || "download_failed"
+          });
+          return;
+        }
+        resolve({ ok: true, downloadId, location: `Downloads/Profiles/${pdfFilename}` });
+      }
+    );
+  });
+}
+
+async function waitForMessagingOrComplete(tabId, timeoutMs = 20000, requireMessagingUrl = false) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab && tab.status === "complete") {
+        if (!requireMessagingUrl || /^https:\/\/www\.linkedin\.com\/messaging\//i.test(tab.url || "")) {
+          return tab;
+        }
+      }
+    } catch {
+      return null;
+    }
+    await delay(400);
+  }
+  try {
+    return await chrome.tabs.get(tabId);
+  } catch {
+    return null;
+  }
+}
+
+async function checkTabAuthBlocker(tabId, kind) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const url = (tab && tab.url) || "";
+    if (kind === "gemini" && /accounts\.google\.com/i.test(url)) {
+      return "Please sign in to Gemini in this tab, then retry.";
+    }
+    if (kind === "linkedin" && /\/(checkpoint|challenge|uas\/login|authwall)/i.test(url)) {
+      return "LinkedIn asked for login or security verification. Please complete it manually in this tab.";
+    }
+  } catch {}
+  return "";
+}
+
+async function prefillLinkedInTab(tabId, { profileUrl, name, message, resume, appsScriptUrl, pdfFilename }) {
+  const ready = await ensureDmScript(tabId, "DM_PING", "linkedin_dm.js");
+  if (!ready) {
+    const blocker = await checkTabAuthBlocker(tabId, "linkedin");
+    if (blocker) return { ok: false, blocked: true, error: blocker };
+  }
+
+  const payload = {
+    type: "PREFILL_MESSAGE_AND_RESUME",
+    targetName: name || "",
+    message: message || "",
+    resumeBase64: resume ? resume.base64 : "",
+    resumeFilename: resume ? resume.filename : ""
+  };
+
+  let res = null;
+  let sendError = "";
+  try {
+    res = await chrome.tabs.sendMessage(tabId, payload);
+  } catch (err) {
+    sendError = err.message || String(err);
+  }
+
+  // Handle full-page navigation to /messaging/* (e.g. clicking <a href="/messaging/compose/..."> unloaded /in/* content script)
+  if (!res || (!res.ok && res.shouldNavigateTo)) {
+    if (res && res.shouldNavigateTo && /^https:\/\/www\.linkedin\.com\/messaging\//i.test(res.shouldNavigateTo)) {
+      await chrome.tabs.update(tabId, { url: res.shouldNavigateTo, active: true });
+      await waitForMessagingOrComplete(tabId, 20000, true);
+      await delay(1500);
+    } else {
+      await delay(500);
+      const isNavError = Boolean(
+        sendError && /back\/forward|message (?:port|channel) closed|receiving end|context invalidated/i.test(sendError)
+      );
+      const waitMs = isNavError ? 15000 : 2500;
+      const tabNow = await waitForMessagingOrComplete(tabId, waitMs, true);
+      if (tabNow && /^https:\/\/www\.linkedin\.com\/messaging\//i.test(tabNow.url || "")) {
+        await delay(1200);
+      } else if (isNavError) {
+        await delay(1200);
+      } else {
+        return res || { ok: false, error: sendError || "Could not pre-fill LinkedIn message." };
+      }
+    }
+
+    const ready2 = await ensureDmScript(tabId, "DM_PING", "linkedin_dm.js");
+    if (!ready2) {
+      const blocker = await checkTabAuthBlocker(tabId, "linkedin");
+      if (blocker) return { ok: false, blocked: true, error: blocker };
+    }
+    try {
+      res = await chrome.tabs.sendMessage(tabId, {
+        type: "PREFILL_OPEN_COMPOSER",
+        targetName: name || "",
+        message: message || "",
+        resumeBase64: resume ? resume.base64 : "",
+        resumeFilename: resume ? resume.filename : ""
+      });
+    } catch (err2) {
+      res = { ok: false, error: err2.message || sendError || "Could not pre-fill LinkedIn Messaging compose box." };
+    }
+  }
+
+  if (res && res.ok) {
+    if (appsScriptUrl) {
+      const patch = {
+        action: "updateDm",
+        profileUrl,
+        dmStatus: "Pre-filled",
+        draftMessage: message || ""
+      };
+      if (pdfFilename) patch.profilePdf = pdfFilename;
+      await postToAppsScript(appsScriptUrl, patch);
+    }
+    await setDmState({
+      status: "ready_to_send",
+      step: "Ready for 1-click Send",
+      message: res.resumeAttached
+        ? `Draft + ${resume ? resume.filename : "resume"} attached for ${name || "contact"}. Click Send in LinkedIn!`
+        : resume
+          ? res.resumeReason === "preview_not_detected"
+            ? `Draft pre-filled for ${name || "contact"}. Resume preview was not detected — verify or attach ${resume.filename} via paperclip before clicking Send.`
+            : `Draft pre-filled for ${name || "contact"} (attach ${resume.filename} via paperclip if missing), then click Send.`
+          : `Draft pre-filled for ${name || "contact"}. Review & click Send in LinkedIn!`,
+      profileUrl,
+      name: name || "",
+      ...(pdfFilename ? { profilePdf: pdfFilename } : {}),
+      draftMessage: message || ""
+    });
+  }
+  return res || { ok: false, error: sendError || "Could not pre-fill LinkedIn message." };
+}
+
+function resolveGeminiTargetUrl(dmSettings) {
+  const explicitNotebookUrl = (dmSettings.notebookUrl || "").trim();
+  if (explicitNotebookUrl) return explicitNotebookUrl;
+
+  const hasNotebookKey = Object.prototype.hasOwnProperty.call(dmSettings, "notebookUrl");
+  if (!hasNotebookKey) {
+    // Upgrade path from v1.6.0 where gemUrl defaulted to /app and notebookUrl didn't exist yet
+    const legacyUrl = (dmSettings.gemUrl || "").trim();
+    if (/\/notebook\//i.test(legacyUrl)) return legacyUrl;
+    return DEFAULT_DM_SETTINGS.notebookUrl;
+  }
+
+  const fallbackGemUrl = (dmSettings.gemUrl || "").trim();
+  if (fallbackGemUrl && !/\/app\/?$/i.test(fallbackGemUrl)) return fallbackGemUrl;
+  return "https://gemini.google.com/app";
+}
+
+async function prefillOnlyOnLinkedIn(msg) {
+  const stored = await chrome.storage.local.get([RESUME_KEY]);
+  const resume = stored[RESUME_KEY] || null;
+  const profileUrl = msg.profileUrl;
+  if (!profileUrl) return { ok: false, error: "Missing profile URL." };
+
+  await setDmState({
+    status: "running",
+    step: "Pre-filling LinkedIn DM",
+    message: `Opening ${msg.name || "profile"} to pre-fill draft & attach resume…`,
+    profileUrl,
+    name: msg.name || ""
+  });
+
+  const tab = await chrome.tabs.create({ url: profileUrl, active: true });
+  await waitForTabComplete(tab.id, 20000);
+  await delay(1500);
+
+  const res = await prefillLinkedInTab(tab.id, {
+    profileUrl,
+    name: msg.name || "",
+    message: msg.message || "",
+    resume,
+    appsScriptUrl: msg.appsScriptUrl,
+    pdfFilename: msg.profilePdf || ""
+  });
+
+  if (!res || !res.ok) {
+    await setDmState({
+      status: res && res.blocked ? "blocked" : "error",
+      step: res && res.blocked ? "Paused (LinkedIn check)" : "Pre-fill failed",
+      message: (res && res.error) || "Could not pre-fill LinkedIn message.",
+      profileUrl,
+      name: msg.name || ""
+    });
+  }
+  return res;
+}
+
+async function runReferralPipeline(msg) {
+  const { profileUrl, name, appsScriptUrl } = msg;
+  const company = String(msg.company || "").trim();
+  if (!profileUrl) return { ok: false, error: "Missing LinkedIn profile URL." };
+
+  const stored = await chrome.storage.local.get([DM_SETTINGS_KEY, RESUME_KEY]);
+  const dmSettings = { ...DEFAULT_DM_SETTINGS, ...(stored[DM_SETTINGS_KEY] || {}) };
+  const resume = stored[RESUME_KEY] || null;
+  const notebookName = (dmSettings.notebookName || DEFAULT_DM_SETTINGS.notebookName).trim();
+  const notebookUrl = resolveGeminiTargetUrl(stored[DM_SETTINGS_KEY] || {});
+  const modelName = (dmSettings.modelName || DEFAULT_DM_SETTINGS.modelName).trim();
+  const thinkingLevel = (dmSettings.thinkingLevel || DEFAULT_DM_SETTINGS.thinkingLevel).trim();
+  const gemName = (dmSettings.gemName || DEFAULT_DM_SETTINGS.gemName).trim();
+  const promptText = typeof dmSettings.geminiPrompt === "string" ? dmSettings.geminiPrompt.trim() : "";
+
+  const expectedPdfFilename = buildProfilePdfFilename(name, company);
+
+  // Step 1: Open LinkedIn profile & download PDF
+  await setDmState({
+    status: "running",
+    step: "1/4 Downloading Profile PDF",
+    message: `Opening ${name || "profile"} on LinkedIn → More → Save to PDF (${expectedPdfFilename})…`,
+    profileUrl,
+    name: name || ""
+  });
+
+  const profileTab = await chrome.tabs.create({ url: profileUrl, active: true });
+  await waitForTabComplete(profileTab.id, 22000);
+  await delay(1600);
+  const profileReady = await ensureDmScript(profileTab.id, "DM_PING", "linkedin_dm.js");
+  if (!profileReady) {
+    const blocker = await checkTabAuthBlocker(profileTab.id, "linkedin");
+    if (blocker) {
+      await setDmState({
+        status: "blocked",
+        step: "Paused (LinkedIn check)",
+        message: blocker,
+        profileUrl,
+        name: name || ""
+      });
+      return { ok: false, blocked: true, error: blocker };
+    }
+  }
+
+  pendingPdfRename = {
+    filename: expectedPdfFilename,
+    startedAt: Date.now(),
+    expiresAt: Date.now() + 45000
+  };
+
+  const dlPromise = waitForPdfDownloadOrAmbry(Date.now(), 35000);
+  let saveRes = null;
+  try {
+    saveRes = await chrome.tabs.sendMessage(profileTab.id, { type: "SAVE_PROFILE_PDF" });
+  } catch (err) {
+    saveRes = { ok: false, error: err.message };
+  }
+
+  if (!saveRes || !saveRes.ok) {
+    pendingPdfRename = null;
+    await setDmState({
+      status: saveRes && saveRes.blocked ? "blocked" : "error",
+      step: saveRes && saveRes.blocked ? "Paused (LinkedIn check)" : "PDF save failed",
+      message: (saveRes && saveRes.error) || "Could not trigger Save to PDF on LinkedIn.",
+      profileUrl,
+      name: name || ""
+    });
+    return saveRes || { ok: false, error: "Save to PDF failed." };
+  }
+
+  const dlRes = await dlPromise;
+  pendingPdfRename = null;
+
+  if (!dlRes.ok) {
+    await setDmState({
+      status: "error",
+      step: "PDF download timed out",
+      message: dlRes.error,
+      profileUrl,
+      name: name || ""
+    });
+    return dlRes;
+  }
+
+  let savedPdfFilename = expectedPdfFilename;
+  const rawDownloadBasename = getBasename(dlRes.filename);
+
+  // Step 2: Read PDF bytes & save into unified Profiles folder
+  await setDmState({
+    status: "running",
+    step: "2/4 Saving & Reading Profile PDF",
+    message:
+      dlRes.mode === "ambry"
+        ? `Fetching "${savedPdfFilename}" directly from LinkedIn…`
+        : `Reading "${rawDownloadBasename}"…`,
+    profileUrl,
+    name: name || "",
+    profilePdf: savedPdfFilename
+  });
+
+  const pdfData =
+    dlRes.mode === "ambry"
+      ? await fetchAmbryPdfAsBase64(dlRes.ambryUrl, savedPdfFilename)
+      : await readLocalPdfAsBase64(dlRes.filename, dlRes.url || "", dlRes.finalUrl || "");
+
+  // Close the stray inline Ambry PDF tab once we have captured it (keep profileTab open!)
+  if (dlRes.mode === "ambry" && dlRes.tabId && dlRes.tabId !== profileTab.id) {
+    try {
+      await chrome.tabs.remove(dlRes.tabId);
+    } catch {}
+  }
+
+  const profileTabReplacedByAmbry = dlRes.mode === "ambry" && dlRes.tabId === profileTab.id;
+  if (!pdfData.ok) {
+    if (appsScriptUrl) {
+      await postToAppsScript(appsScriptUrl, {
+        action: "updateDm",
+        profileUrl,
+        profilePdf: savedPdfFilename
+      });
+    }
+    await setDmState({
+      status: "error",
+      step: pdfData.needsFileAccess ? "Needs Chrome file permission" : "Could not read Profile PDF",
+      message: pdfData.error,
+      profileUrl,
+      name: name || "",
+      profilePdf: savedPdfFilename
+    });
+    return pdfData;
+  }
+
+  // Save directly to the unified extension Profiles folder if user connected it via Setup;
+  // otherwise keep/save a renamed copy under Downloads/Profiles/<Name - Company>.pdf.
+  const dirSaveRes = await savePdfToProfilesFolder(pdfData.base64, savedPdfFilename);
+  let savedLocationNote = "";
+  if (dirSaveRes && dirSaveRes.ok) {
+    savedPdfFilename = dirSaveRes.savedName || expectedPdfFilename;
+    savedLocationNote = `Saved to ${dirSaveRes.folderName || "Profiles"}/${savedPdfFilename}`;
+    // Remove temp duplicate in Downloads when direct folder save succeeded so there's a single unified copy
+    if (dlRes.mode === "download" && dlRes.id && chrome.downloads) {
+      try {
+        if (chrome.downloads.removeFile) await chrome.downloads.removeFile(dlRes.id);
+        if (chrome.downloads.erase) await chrome.downloads.erase({ id: dlRes.id });
+      } catch {}
+    }
+  } else if (dlRes.mode === "ambry") {
+    const dlSave = await downloadRenamedPdfFallback(dlRes.ambryUrl, savedPdfFilename);
+    savedLocationNote = dlSave.ok ? `Saved to ${dlSave.location}` : "";
+  } else if (/[\\/]Profiles[\\/]/i.test(dlRes.filename || "")) {
+    // Capture Chrome's actual filename (including any "(1)" uniquify suffix)
+    savedPdfFilename = rawDownloadBasename || expectedPdfFilename;
+    savedLocationNote = `Saved to Downloads/Profiles/${savedPdfFilename}`;
+  } else {
+    const fallbackUrl =
+      dlRes.finalUrl ||
+      dlRes.url ||
+      (pdfData.base64 ? `data:application/pdf;base64,${pdfData.base64}` : "");
+    const dlSave = await downloadRenamedPdfFallback(fallbackUrl, expectedPdfFilename);
+    if (dlSave.ok) {
+      savedLocationNote = `Saved to ${dlSave.location}`;
+    } else {
+      savedPdfFilename = rawDownloadBasename || expectedPdfFilename;
+      savedLocationNote = `Saved to Downloads/${savedPdfFilename}`;
+    }
+  }
+
+  // Step 3: Open Gemini Notebook ("Referrals !"), open/create company chat, pick Neon High, upload PDF
+  await setDmState({
+    status: "running",
+    step: "3/4 Generating message in Gemini",
+    message: `Opening "${notebookName}" → "${company || "New chat"}" (${modelName} ${thinkingLevel})…${savedLocationNote ? ` [${savedLocationNote}]` : ""}`,
+    profileUrl,
+    name: name || "",
+    profilePdf: savedPdfFilename
+  });
+
+  const geminiTab = await chrome.tabs.create({ url: notebookUrl, active: true });
+  await waitForTabComplete(geminiTab.id, 25000);
+  await delay(2200);
+  const geminiReady = await ensureDmScript(geminiTab.id, "GEMINI_PING", "gemini_content.js");
+  if (!geminiReady) {
+    const blocker = await checkTabAuthBlocker(geminiTab.id, "gemini");
+    if (blocker) {
+      await setDmState({
+        status: "blocked",
+        step: "Gemini sign-in needed",
+        message: blocker,
+        profileUrl,
+        name: name || "",
+        profilePdf: savedPdfFilename
+      });
+      return { ok: false, blocked: true, error: blocker };
+    }
+  }
+
+  let gemRes = null;
+  try {
+    gemRes = await chrome.tabs.sendMessage(geminiTab.id, {
+      type: "GEMINI_GENERATE_FROM_PDF",
+      pdfBase64: pdfData.base64,
+      pdfFilename: savedPdfFilename,
+      company,
+      notebookName,
+      notebookUrl,
+      modelName,
+      thinkingLevel,
+      gemName,
+      promptText
+    });
+  } catch (err) {
+    gemRes = { ok: false, error: err.message };
+  }
+
+  if (!gemRes || !gemRes.ok || !gemRes.text) {
+    await setDmState({
+      status: gemRes && gemRes.blocked ? "blocked" : "error",
+      step: gemRes && gemRes.blocked ? "Gemini sign-in needed" : "Gemini step paused",
+      message: (gemRes && gemRes.error) || "Could not generate message in Gemini. Check the Gemini tab.",
+      profileUrl,
+      name: name || "",
+      profilePdf: savedPdfFilename
+    });
+    return gemRes || { ok: false, error: "Gemini generation failed." };
+  }
+
+  const draftMessage = gemRes.text.trim();
+
+  // Save draft to Google Sheet right away so nothing is ever lost
+  if (appsScriptUrl) {
+    await postToAppsScript(appsScriptUrl, {
+      action: "updateDm",
+      profileUrl,
+      dmStatus: "Draft Ready",
+      draftMessage,
+      profilePdf: savedPdfFilename
+    });
+  }
+
+  // Step 4: Return to LinkedIn profile, open Message box (overlay or /messaging/*), pre-fill draft + attach Resume PDF
+  await setDmState({
+    status: "running",
+    step: "4/4 Pre-filling LinkedIn DM",
+    message: `Opening chat with ${name || "contact"} and attaching resume…`,
+    profileUrl,
+    name: name || "",
+    profilePdf: savedPdfFilename,
+    draftMessage
+  });
+
+  if (profileTabReplacedByAmbry) {
+    await chrome.tabs.update(profileTab.id, { url: profileUrl, active: true });
+    await waitForTabComplete(profileTab.id, 22000);
+    await delay(1400);
+  } else {
+    await chrome.tabs.update(profileTab.id, { active: true });
+    await delay(900);
+  }
+
+  const prefillRes = await prefillLinkedInTab(profileTab.id, {
+    profileUrl,
+    name: name || "",
+    message: draftMessage,
+    resume,
+    appsScriptUrl,
+    pdfFilename: savedPdfFilename
+  });
+
+  if (!prefillRes || !prefillRes.ok) {
+    await setDmState({
+      status: "error",
+      step: "Draft saved (pre-fill paused)",
+      message: `Draft saved to Sheet! ${(prefillRes && prefillRes.error) || "Could not open LinkedIn chat automatically."}`,
+      profileUrl,
+      name: name || "",
+      profilePdf: savedPdfFilename,
+      draftMessage
+    });
+  }
+
+  return {
+    ok: true,
+    draftMessage,
+    profilePdf: savedPdfFilename,
+    savedLocation: savedLocationNote,
+    prefill: prefillRes,
+    gemNote: gemRes.gemNote || "",
+    renameNote: gemRes.renameNote || ""
+  };
+}
