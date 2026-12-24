@@ -1,0 +1,695 @@
+/**
+ * Google Apps Script for LinkedIn Referral Connector & Accepted-Connection Sync
+ *
+ * Setup (if updating an existing Web App deployment):
+ * 1. Open your Google Sheet -> Extensions -> Apps Script.
+ * 2. Replace all code in Code.gs with this entire file and click Save.
+ * 3. To keep your existing Chrome extension Web App URL:
+ *    Deploy -> Manage deployments -> Edit (pencil) -> Version: New version -> Deploy.
+ *    (If deploying for the first time: Deploy -> New deployment -> Web app ->
+ *     Execute as: Me | Who has access: Anyone -> Deploy, and copy the /exec URL
+ *     into the extension's "Sheet & Rules" tab.)
+ * 4. Enable the 3-hour LinkedIn acceptance sync:
+ *    - In the Apps Script toolbar dropdown, select `syncAcceptedConnections` and
+ *      click Run once to approve Gmail + Sheets permissions.
+ *    - Then select `setupEvery3HoursTrigger` and click Run once (or use the
+ *      "LinkedIn Sync" menu in your Sheet after refreshing it).
+ */
+
+const SHEET_NAME = "Referrals";
+const HEADERS = [
+  "Name",
+  "Profile URL",
+  "Current",
+  "Company",
+  "Ex",
+  "Location",
+  "Status",
+  "Match Reason",
+  "Connected At",
+  "Timestamp",
+  "DM Status",
+  "DM Sent At",
+  "Draft Message",
+  "Profile PDF"
+];
+const COL_NAME = 1;           // A (index 0)
+const COL_PROFILE_URL = 2;    // B (index 1)
+const COL_CURRENT = 3;        // C (index 2)
+const COL_COMPANY = 4;        // D (index 3)
+const COL_EX = 5;             // E (index 4)
+const COL_LOCATION = 6;       // F (index 5)
+const COL_STATUS = 7;         // G (index 6)
+const COL_REASON = 8;         // H (index 7)
+const COL_CONNECTED_AT = 9;   // I (index 8)
+const COL_TIMESTAMP = 10;     // J (index 9)
+const COL_DM_STATUS = 11;     // K (index 10)
+const COL_DM_SENT_AT = 12;    // L (index 11)
+const COL_DRAFT_MSG = 13;     // M (index 12)
+const COL_PROFILE_PDF = 14;   // N (index 13)
+
+// Optional: only needed if you run this script standalone instead of Extensions -> Apps Script
+const SPREADSHEET_ID = "";
+
+// Accepted-invitation email sync settings
+const CONNECTED_STATUS = "Connected";
+const GMAIL_QUERY = "from:invitations@linkedin.com newer_than:45d";
+const GMAIL_MAX_THREADS = 100;
+const PROCESSED_IDS_PROP = "LRC_PROCESSED_MSG_IDS";
+const MAX_STORED_MSG_IDS = 350; // Keeps property value safely under Apps Script's 9 KB limit
+const SYNC_HANDLER_NAME = "syncAcceptedConnections";
+const SYNC_INTERVAL_HOURS = 3;
+
+function getSpreadsheet() {
+  return SPREADSHEET_ID
+    ? SpreadsheetApp.openById(SPREADSHEET_ID)
+    : SpreadsheetApp.getActiveSpreadsheet();
+}
+
+function getOrCreateSheet() {
+  const ss = getSpreadsheet();
+  let sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(SHEET_NAME);
+  }
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(HEADERS);
+    sheet.getRange(1, 1, 1, HEADERS.length).setFontWeight("bold");
+    sheet.setFrozenRows(1);
+  } else {
+    // Ensure expected column headers exist in I–N without touching existing data
+    const headerUpdates = [
+      [COL_CONNECTED_AT, "Connected At"],
+      [COL_TIMESTAMP, "Timestamp"],
+      [COL_DM_STATUS, "DM Status"],
+      [COL_DM_SENT_AT, "DM Sent At"],
+      [COL_DRAFT_MSG, "Draft Message"],
+      [COL_PROFILE_PDF, "Profile PDF"]
+    ];
+    for (const [col, label] of headerUpdates) {
+      const cell = sheet.getRange(1, col);
+      if (!String(cell.getValue() || "").trim()) {
+        cell.setValue(label).setFontWeight("bold");
+      }
+    }
+  }
+  return sheet;
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("LinkedIn Sync")
+    .addItem("Sync accepted connections now", SYNC_HANDLER_NAME)
+    .addSeparator()
+    .addItem("Enable auto-sync (every 3 hours)", "setupEvery3HoursTrigger")
+    .addItem("Stop auto-sync", "removeAcceptedSyncTriggers")
+    .addToUi();
+}
+
+function jsonResponse(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doGet() {
+  return jsonResponse({ ok: true, message: "LinkedIn Referral Connector webhook is live." });
+}
+
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : "{}";
+    const payload = JSON.parse(raw);
+
+    if (payload.action === "ping") {
+      getOrCreateSheet();
+      return jsonResponse({ ok: true, message: "Connected to sheet successfully." });
+    }
+
+    if (payload.action === "append" && Array.isArray(payload.rows)) {
+      const sheet = getOrCreateSheet();
+      const lastRow = sheet.getLastRow();
+      const existingUrls = new Set();
+
+      if (lastRow > 1) {
+        const urlValues = sheet.getRange(2, COL_PROFILE_URL, lastRow - 1, 1).getValues();
+        for (const [val] of urlValues) {
+          if (val) existingUrls.add(normalizeUrl(val));
+        }
+      }
+
+      const toAdd = [];
+      let skippedDuplicates = 0;
+
+      for (const r of payload.rows) {
+        const cleanUrl = normalizeUrl(r.profileUrl || "");
+        if (cleanUrl && existingUrls.has(cleanUrl)) {
+          skippedDuplicates++;
+          continue;
+        }
+        if (cleanUrl) existingUrls.add(cleanUrl);
+
+        const company = r.company || "";
+        const hasSplit = typeof r.current === "string" || typeof r.ex === "string";
+        const split = hasSplit
+          ? {
+              current: cleanCurrentRoleServer(r.current || "", company),
+              ex: String(r.ex || "")
+                .split(/\s*\|\s*/)
+                .map((s) => formatExEntryServer(s))
+                .filter(Boolean)
+                .join(", ")
+            }
+          : splitDesignationServer(r.designation || "", company);
+
+        toAdd.push([
+          cleanPersonNameServer(r.name || ""),
+          r.profileUrl || "",
+          split.current,
+          company,
+          split.ex,
+          cleanLocationServer(r.location || ""),
+          r.status || "",
+          r.reason || "",
+          "", // Connected At (populated by syncAcceptedConnections)
+          r.timestamp || new Date().toISOString(),
+          "", // DM Status
+          "", // DM Sent At
+          "", // Draft Message
+          ""  // Profile PDF
+        ]);
+      }
+
+      if (toAdd.length > 0) {
+        sheet.getRange(sheet.getLastRow() + 1, 1, toAdd.length, HEADERS.length).setValues(toAdd);
+      }
+
+      return jsonResponse({
+        ok: true,
+        added: toAdd.length,
+        skippedDuplicates: skippedDuplicates
+      });
+    }
+
+    if (payload.action === "listDue") {
+      const sheet = getOrCreateSheet();
+      const lastRow = sheet.getLastRow();
+      const delayHours = Math.max(0, Number(payload.delayHours ?? 3));
+      const delayMs = delayHours * 3600 * 1000;
+      const nowMs = Date.now();
+
+      const due = [];
+      const waiting = [];
+      const done = [];
+
+      if (lastRow > 1) {
+        const rows = sheet.getRange(2, 1, lastRow - 1, HEADERS.length).getValues();
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          const status = String(row[COL_STATUS - 1] || "").trim();
+          if (status.toLowerCase() !== CONNECTED_STATUS.toLowerCase()) continue;
+
+          const connectedAtRaw = row[COL_CONNECTED_AT - 1];
+          const connectedAtStr = connectedAtRaw instanceof Date
+            ? connectedAtRaw.toISOString()
+            : String(connectedAtRaw || "").trim();
+          const connectedMs = connectedAtStr ? Date.parse(connectedAtStr) : NaN;
+          const dmStatus = String(row[COL_DM_STATUS - 1] || "").trim();
+          const dmSentAtRaw = row[COL_DM_SENT_AT - 1];
+          const dmSentAt = dmSentAtRaw instanceof Date
+            ? dmSentAtRaw.toISOString()
+            : String(dmSentAtRaw || "").trim();
+
+          const item = {
+            rowNumber: i + 2,
+            name: String(row[COL_NAME - 1] || "").trim(),
+            profileUrl: String(row[COL_PROFILE_URL - 1] || "").trim(),
+            current: String(row[COL_CURRENT - 1] || "").trim(),
+            company: String(row[COL_COMPANY - 1] || "").trim(),
+            ex: String(row[COL_EX - 1] || "").trim(),
+            location: String(row[COL_LOCATION - 1] || "").trim(),
+            status: status,
+            connectedAt: connectedAtStr,
+            dueAt: Number.isFinite(connectedMs) ? new Date(connectedMs + delayMs).toISOString() : "",
+            dmStatus: dmStatus,
+            dmSentAt: dmSentAt,
+            draftMessage: String(row[COL_DRAFT_MSG - 1] || ""),
+            profilePdf: String(row[COL_PROFILE_PDF - 1] || "")
+          };
+
+          const dmLower = dmStatus.toLowerCase();
+          if (dmLower === "sent" || dmLower === "skipped") {
+            done.push(item);
+          } else if (Number.isFinite(connectedMs) && nowMs >= connectedMs + delayMs) {
+            due.push(item);
+          } else if (!connectedAtStr) {
+            // Connected but missing timestamp — surface as due so user isn't stuck
+            due.push(item);
+          } else {
+            waiting.push(item);
+          }
+        }
+      }
+
+      return jsonResponse({
+        ok: true,
+        delayHours: delayHours,
+        serverTime: new Date(nowMs).toISOString(),
+        due: due,
+        waiting: waiting,
+        done: done
+      });
+    }
+
+    if (payload.action === "updateDm") {
+      const sheet = getOrCreateSheet();
+      const lastRow = sheet.getLastRow();
+      const targetUrl = normalizeUrl(payload.profileUrl || "");
+      const targetSlug = extractProfileSlug(payload.profileUrl || "");
+      if (!targetUrl && !targetSlug) {
+        return jsonResponse({ ok: false, error: "profileUrl is required for updateDm." });
+      }
+      if (lastRow <= 1) {
+        return jsonResponse({ ok: false, error: "No rows found in sheet." });
+      }
+
+      const urls = sheet.getRange(2, COL_PROFILE_URL, lastRow - 1, 1).getValues();
+      let matchRow = -1;
+      for (let i = 0; i < urls.length; i++) {
+        const val = String(urls[i][0] || "");
+        if (normalizeUrl(val) === targetUrl || (targetSlug && extractProfileSlug(val) === targetSlug)) {
+          matchRow = i + 2;
+          break;
+        }
+      }
+      if (matchRow === -1) {
+        return jsonResponse({ ok: false, error: "Matching profile URL not found in sheet." });
+      }
+
+      if (typeof payload.dmStatus === "string") {
+        sheet.getRange(matchRow, COL_DM_STATUS).setValue(payload.dmStatus);
+      }
+      if (typeof payload.dmSentAt === "string") {
+        sheet.getRange(matchRow, COL_DM_SENT_AT).setValue(payload.dmSentAt);
+      }
+      if (typeof payload.draftMessage === "string") {
+        sheet.getRange(matchRow, COL_DRAFT_MSG).setValue(payload.draftMessage);
+      }
+      if (typeof payload.profilePdf === "string") {
+        sheet.getRange(matchRow, COL_PROFILE_PDF).setValue(payload.profilePdf);
+      }
+
+      return jsonResponse({ ok: true, rowNumber: matchRow });
+    }
+
+    return jsonResponse({ ok: false, error: "Unsupported action." });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: String(err && err.message ? err.message : err) });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ---------- Accepted Invitation Gmail -> Sheet Sync ----------
+
+function normalizeUrl(url) {
+  return String(url || "").trim().toLowerCase().replace(/\/+$/, "");
+}
+
+function safeDecode(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch (err) {
+    return text;
+  }
+}
+
+function extractProfileSlug(text) {
+  const match = String(text || "").match(/linkedin\.com\/(?:comm\/)?in\/([a-zA-Z0-9_%-]+)/i);
+  if (!match) return "";
+  return safeDecode(match[1]).toLowerCase().replace(/\/+$/, "");
+}
+
+function extractAllProfileSlugs(htmlBody, plainBody) {
+  const slugs = new Set();
+  const re = /linkedin\.com\/(?:comm\/)?in\/([a-zA-Z0-9_%-]+)/gi;
+  for (const body of [htmlBody || "", plainBody || ""]) {
+    let m;
+    while ((m = re.exec(body)) !== null) {
+      const slug = safeDecode(m[1]).toLowerCase().replace(/\/+$/, "");
+      if (slug) slugs.add(slug);
+    }
+    re.lastIndex = 0;
+  }
+  return Array.from(slugs);
+}
+
+function cleanPersonNameServer(raw) {
+  return String(raw || "")
+    .replace(/\s+/g, " ")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .trim()
+    .replace(/^View\s+/i, "")
+    .replace(/['’]s profile$/i, "")
+    .replace(/\s*[•·|].*$/i, "")
+    .replace(/\s+Status is\s+(online|reachable|offline).*$/i, "")
+    .replace(/\s+Verified.*$/i, "")
+    .trim();
+}
+
+function normalizeRoleCompareServer(str) {
+  return String(str || "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\bhuman resources?\b/g, "hr")
+    .replace(/\binternet\s+pvt\.?\s*ltd\.?\b/g, "")
+    .replace(/\bpvt\.?\s*ltd\.?\b/g, "")
+    .replace(/\bprivate\s+limited\b/g, "")
+    .replace(/\blimited\b/g, "")
+    .replace(/\bltd\.?\b/g, "")
+    .replace(/\s*@\s*/g, " at ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function cleanLocationServer(raw) {
+  let loc = String(raw || "")
+    .replace(/\s+/g, " ")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .trim();
+  if (!loc) return "";
+  const parts = loc
+    .split(/\s*,\s*/)
+    .map((p) => p.trim())
+    .filter((p) => p && !/^india$/i.test(p));
+  loc = parts.join(", ").replace(/\s*,\s*$/, "").trim();
+  return /^india$/i.test(loc) ? "" : loc;
+}
+
+function escapeRegexServer(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function cleanCurrentRoleServer(rawCurrent, company) {
+  const text = String(rawCurrent || "")
+    .replace(/\s+/g, " ")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .trim();
+  if (!text) return "";
+  const cleanComp = String(company || "").trim();
+  const compEsc = cleanComp ? escapeRegexServer(cleanComp) : "";
+  const suffix =
+    "(?:\\s+(?:india|fashion|internet(?:\\s+pvt\\.?\\s*ltd\\.?)?|pvt\\.?\\s*ltd\\.?|private\\s+limited|limited|ltd\\.?|technologies|tech|group|labs|global))?";
+
+  return text
+    .split(/\s*\|\s*/)
+    .map((seg) => {
+      let s = seg.trim();
+      if (!s) return "";
+      if (/\bmutual\s+connections?\b/i.test(s)) return "";
+      if (!cleanComp) return s;
+      if (new RegExp("^" + compEsc + suffix + "$", "i").test(s)) return "";
+      s = s.replace(new RegExp("\\s*(?:\\bat\\b|@)\\s*" + compEsc + suffix + "(?=\\s*$|\\s*[,;)])", "gi"), "");
+      s = s.replace(new RegExp("\\s*[-–—]\\s*" + compEsc + suffix + "\\s*$", "gi"), "");
+      s = s.replace(new RegExp("\\s*,\\s*" + compEsc + suffix + "\\s*$", "gi"), "");
+      return s.replace(/\s+/g, " ").replace(/[\s,–—-]+$/, "").trim();
+    })
+    .filter(Boolean)
+    .join(" | ");
+}
+
+function formatExEntryServer(rawSeg) {
+  const s = String(rawSeg || "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  const m = s.match(/^(.+?)\s*(?:\bat\b|@)\s*(.+)$/i);
+  return m ? (m[1].trim() + " - " + m[2].trim()) : s;
+}
+
+function splitDesignationServer(rawDesignation, company) {
+  let text = String(rawDesignation || "")
+    .replace(/\s+/g, " ")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .trim();
+  if (/^not listed$/i.test(text)) text = "";
+  text = text.replace(/^([•·|]\s*)?(1st|2nd|3rd\+?)\s*([•·|]\s*)?/i, "").trim();
+  text = text.replace(/^Current:\s*/i, "").trim();
+
+  let extraCurrent = "";
+  const parenMatch = text.match(/\s*\(\s*Current:\s*([^)]+)\)\s*$/i);
+  if (parenMatch) {
+    extraCurrent = parenMatch[1].trim();
+    text = text.slice(0, parenMatch.index).trim();
+  }
+
+  const segments = text
+    .split(/\s*\|\s*/)
+    .map((s) => s.replace(/^Current:\s*/i, "").trim())
+    .filter(Boolean);
+
+  const exPrefixRe = /^(?:ex(?:\s*[-–—:]\s*|\s+)|past\s*:\s*|former(?:ly)?\s+|previously\s+)/i;
+  const currentParts = [];
+  const exParts = [];
+
+  for (const seg of segments) {
+    if (exPrefixRe.test(seg)) {
+      const cleanedEx = formatExEntryServer(seg.replace(exPrefixRe, "").trim());
+      if (cleanedEx) exParts.push(cleanedEx);
+    } else {
+      currentParts.push(seg);
+    }
+  }
+
+  if (extraCurrent) {
+    const baseCmp = normalizeRoleCompareServer(currentParts.join(" "));
+    const extraCmp = normalizeRoleCompareServer(extraCurrent);
+    if (extraCmp && extraCmp !== baseCmp && !baseCmp.includes(extraCmp)) {
+      currentParts.push(extraCurrent);
+    }
+  }
+
+  return {
+    current: cleanCurrentRoleServer(currentParts.join(" | "), company || ""),
+    ex: exParts.join(", ")
+  };
+}
+
+function normalizeName(raw) {
+  return cleanPersonNameServer(raw).toLowerCase();
+}
+
+function isAcceptedInvitationEmail(subject, htmlBody, plainBody) {
+  const subj = String(subject || "");
+  const html = String(htmlBody || "");
+  const plain = String(plainBody || "");
+
+  if (/email_accept_invite_(?:single|digest)/i.test(html)) {
+    return true;
+  }
+  if (/^i want to connect$/i.test(subj.trim())) {
+    return false;
+  }
+  return (
+    /accepted your invitation/i.test(subj) ||
+    /you are receiving accepted invitation emails/i.test(plain)
+  );
+}
+
+function extractSingleSenderName(fromHeader) {
+  const m = String(fromHeader || "").match(/^\s*"?([^"<]+?)\s+via\s+LinkedIn"?\s*</i);
+  return m ? normalizeName(m[1]) : "";
+}
+
+function loadProcessedIds() {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(PROCESSED_IDS_PROP);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+function saveProcessedIds(idsArray) {
+  const trimmed = idsArray.slice(-MAX_STORED_MSG_IDS);
+  PropertiesService.getScriptProperties().setProperty(
+    PROCESSED_IDS_PROP,
+    JSON.stringify(trimmed)
+  );
+}
+
+/**
+ * Scans recent LinkedIn accepted-invitation emails (both single and digest emails),
+ * matches them against the Referrals sheet by Profile URL slug first (with an exact
+ * unique full-name fallback for single-accept emails), and marks Status = "Connected"
+ * while recording the acceptance email timestamp in column I ("Connected At").
+ */
+function syncAcceptedConnections() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    Logger.log("Skipped sync: another execution holds the script lock.");
+    return { skipped: true };
+  }
+
+  try {
+    const sheet = getOrCreateSheet();
+    const lastRow = sheet.getLastRow();
+    if (lastRow <= 1) {
+      Logger.log("Referrals sheet has no data rows yet.");
+      return { checkedEmails: 0, updatedRows: 0 };
+    }
+
+    const rowCount = lastRow - 1;
+    const rows = sheet.getRange(2, 1, rowCount, HEADERS.length).getValues();
+
+    // Index rows by LinkedIn /in/<slug> (Col B, primary) and cleaned full name (Col A, fallback)
+    const slugToIndices = new Map();
+    const nameToIndices = new Map();
+    for (let i = 0; i < rows.length; i++) {
+      const slug = extractProfileSlug(rows[i][COL_PROFILE_URL - 1]);
+      if (slug) {
+        if (!slugToIndices.has(slug)) slugToIndices.set(slug, []);
+        slugToIndices.get(slug).push(i);
+      }
+      const nameKey = normalizeName(rows[i][COL_NAME - 1]);
+      if (nameKey) {
+        if (!nameToIndices.has(nameKey)) nameToIndices.set(nameKey, []);
+        nameToIndices.get(nameKey).push(i);
+      }
+    }
+
+    const processedList = loadProcessedIds();
+    const processedSet = new Set(processedList);
+    const threads = GmailApp.search(GMAIL_QUERY, 0, GMAIL_MAX_THREADS);
+
+    let checkedEmails = 0;
+    let acceptedEmails = 0;
+    let updatedRows = 0;
+    const updatedNames = [];
+    const newlyProcessed = [];
+    const statusCol = rows.map((r) => [r[COL_STATUS - 1]]);
+    const connectedAtCol = rows.map((r) => [r[COL_CONNECTED_AT - 1]]);
+    let dirty = false;
+
+    for (const thread of threads) {
+      const messages = thread.getMessages();
+      for (const msg of messages) {
+        const msgId = msg.getId();
+        if (processedSet.has(msgId)) continue;
+
+        checkedEmails++;
+        const subject = msg.getSubject() || "";
+        const from = msg.getFrom() || "";
+        const htmlBody = msg.getBody() || "";
+        const plainBody = msg.getPlainBody() || "";
+
+        if (!isAcceptedInvitationEmail(subject, htmlBody, plainBody)) {
+          newlyProcessed.push(msgId);
+          processedSet.add(msgId);
+          continue;
+        }
+
+        acceptedEmails++;
+        const isDigest = /email_accept_invite_digest/i.test(htmlBody) ||
+          /you are receiving accepted invitation emails/i.test(plainBody);
+        const slugs = extractAllProfileSlugs(htmlBody, plainBody);
+        const acceptedIso = msg.getDate().toISOString();
+
+        const matchedIndices = new Set();
+        for (const slug of slugs) {
+          const idxs = slugToIndices.get(slug) || [];
+          for (const idx of idxs) matchedIndices.add(idx);
+        }
+
+        // Safe fallback: if a single-accept email didn't match a slug (e.g. changed vanity URL),
+        // match by exact full name ONLY when exactly one row shares that name.
+        if (matchedIndices.size === 0 && !isDigest) {
+          const senderName = extractSingleSenderName(from);
+          const idxs = senderName ? (nameToIndices.get(senderName) || []) : [];
+          if (idxs.length === 1) {
+            matchedIndices.add(idxs[0]);
+          }
+        }
+
+        for (const idx of matchedIndices) {
+          const currentStatus = String(statusCol[idx][0] || "").trim().toLowerCase();
+          if (currentStatus !== CONNECTED_STATUS.toLowerCase()) {
+            statusCol[idx][0] = CONNECTED_STATUS;
+            if (!String(connectedAtCol[idx][0] || "").trim()) {
+              connectedAtCol[idx][0] = acceptedIso;
+            }
+            updatedRows++;
+            updatedNames.push(String(rows[idx][COL_NAME - 1] || rows[idx][COL_PROFILE_URL - 1] || `Row ${idx + 2}`));
+            dirty = true;
+          }
+        }
+
+        newlyProcessed.push(msgId);
+        processedSet.add(msgId);
+      }
+    }
+
+    if (dirty) {
+      sheet.getRange(2, COL_STATUS, rowCount, 1).setValues(statusCol);
+      sheet.getRange(2, COL_CONNECTED_AT, rowCount, 1).setValues(connectedAtCol);
+    }
+
+    if (newlyProcessed.length > 0) {
+      saveProcessedIds(processedList.concat(newlyProcessed));
+    }
+
+    Logger.log(
+      "Checked %s new message(s) (%s accepted email(s)); marked %s row(s) as Connected: %s",
+      checkedEmails,
+      acceptedEmails,
+      updatedRows,
+      updatedNames.join(", ") || "none"
+    );
+
+    return {
+      checkedEmails: checkedEmails,
+      acceptedEmails: acceptedEmails,
+      updatedRows: updatedRows,
+      updatedNames: updatedNames
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Run once to schedule syncAcceptedConnections every 3 hours in Google's cloud.
+ */
+function setupEvery3HoursTrigger() {
+  removeAcceptedSyncTriggers();
+  ScriptApp.newTrigger(SYNC_HANDLER_NAME)
+    .timeBased()
+    .everyHours(SYNC_INTERVAL_HOURS)
+    .create();
+  Logger.log("Scheduled %s to run every %s hour(s).", SYNC_HANDLER_NAME, SYNC_INTERVAL_HOURS);
+}
+
+/**
+ * Removes any existing triggers for syncAcceptedConnections.
+ */
+function removeAcceptedSyncTriggers() {
+  const triggers = ScriptApp.getProjectTriggers();
+  let removed = 0;
+  for (const trigger of triggers) {
+    if (trigger.getHandlerFunction() === SYNC_HANDLER_NAME) {
+      ScriptApp.deleteTrigger(trigger);
+      removed++;
+    }
+  }
+  Logger.log("Removed %s existing trigger(s) for %s.", removed, SYNC_HANDLER_NAME);
+}
+
+/**
+ * Optional utility: clears processed message IDs so the next run re-scans the last 45 days.
+ */
+function resetSyncState() {
+  PropertiesService.getScriptProperties().deleteProperty(PROCESSED_IDS_PROP);
+  Logger.log("Cleared processed message ID cache.");
+}
