@@ -1,0 +1,22 @@
+# Downloaded LinkedIn profile PDFs (personal data - never commit)
+Profiles/
+*.pdf
+
+# Local CSV/TSV exports (personal data - never commit)
+exports/
+*.csv
+
+# Secrets & environment files
+.env
+.env.*
+*.pem
+*.key
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+.vscode/
+.idea/
+node_modules/
