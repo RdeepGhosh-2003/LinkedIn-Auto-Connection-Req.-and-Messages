@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "LinkedIn Referral Connector & Sheet Logger",
-  "version": "1.7.0",
-  "description": "Assist LinkedIn referral networking: filter by HR/Manager/Lead/Director/Senior+ roles, skip interns, log to Google Sheet, watch for accepted connections with desktop alerts, and auto-prepare PDF-based referral DMs via Gemini.",
+  "version": "1.8.0",
+  "description": "Assist LinkedIn referral networking: filter HR/Manager/Lead/Director/Senior+ roles, skip interns, watch acceptances with desktop alerts, rotate/auto-delete numbered Gemini chats, validate replies, auto-Mark-Sent, and prepare DMs in a Worker Window.",
   "permissions": [
     "storage",
     "activeTab",

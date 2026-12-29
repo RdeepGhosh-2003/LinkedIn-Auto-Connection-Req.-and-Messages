@@ -57,8 +57,20 @@ const GMAIL_QUERY = "from:invitations@linkedin.com newer_than:45d";
 const GMAIL_MAX_THREADS = 100;
 const PROCESSED_IDS_PROP = "LRC_PROCESSED_MSG_IDS";
 const MAX_STORED_MSG_IDS = 350; // Keeps property value safely under Apps Script's 9 KB limit
+// Optional high-signal phone push notifications (zero email clutter!)
+// Set PUSH_PROVIDER to "ntfy", "telegram", or "discord" and fill ONLY that provider's field.
+const PUSH_PROVIDER = "none";         // "none" | "ntfy" | "telegram" | "discord"
+const PUSH_HIGH_SIGNAL_ONLY = true;   // true = HR/Recruiter/Hiring Manager/Manager/Director/Head/VP only
+const NTFY_TOPIC = "";                // e.g. "your-private-referral-topic-9x2" (app: ntfy.sh)
+const TELEGRAM_BOT_TOKEN = "";        // from @BotFather (keep private!)
+const TELEGRAM_CHAT_ID = "";          // your numeric Telegram chat ID
+const DISCORD_WEBHOOK_URL = "";       // Discord channel webhook URL
+
+const HIGH_SIGNAL_ROLE_RE =
+  /\b(hr|human resource|talent acquisition|recruiter|recruiting|recruitment|hrbp|people partner|hiring manager|campus hiring|manager|director|head of|vp|avp|svp|vice president|chief|principal)\b/i;
+
 const SYNC_HANDLER_NAME = "syncAcceptedConnections";
-const SYNC_INTERVAL_HOURS = 3;
+const SYNC_INTERVAL_HOURS = 3; // Recommended in UI: Minutes timer -> Every 15 minutes (or hourly)
 
 function getSpreadsheet() {
   return SPREADSHEET_ID
@@ -103,6 +115,8 @@ function onOpen() {
     .addSeparator()
     .addItem("Enable auto-sync (every 3 hours)", "setupEvery3HoursTrigger")
     .addItem("Stop auto-sync", "removeAcceptedSyncTriggers")
+    .addSeparator()
+    .addItem("Test phone push notification", "testPushNotification")
     .addToUi();
 }
 
@@ -568,6 +582,7 @@ function syncAcceptedConnections() {
     let acceptedEmails = 0;
     let updatedRows = 0;
     const updatedNames = [];
+    const newlyConnectedRows = [];
     const newlyProcessed = [];
     const statusCol = rows.map((r) => [r[COL_STATUS - 1]]);
     const connectedAtCol = rows.map((r) => [r[COL_CONNECTED_AT - 1]]);
@@ -621,7 +636,15 @@ function syncAcceptedConnections() {
               connectedAtCol[idx][0] = acceptedIso;
             }
             updatedRows++;
-            updatedNames.push(String(rows[idx][COL_NAME - 1] || rows[idx][COL_PROFILE_URL - 1] || `Row ${idx + 2}`));
+            const dispName = String(rows[idx][COL_NAME - 1] || rows[idx][COL_PROFILE_URL - 1] || `Row ${idx + 2}`);
+            updatedNames.push(dispName);
+            newlyConnectedRows.push({
+              name: String(rows[idx][COL_NAME - 1] || dispName).trim(),
+              profileUrl: String(rows[idx][COL_PROFILE_URL - 1] || "").trim(),
+              current: String(rows[idx][COL_CURRENT - 1] || "").trim(),
+              company: String(rows[idx][COL_COMPANY - 1] || "").trim(),
+              matchReason: String(rows[idx][COL_REASON - 1] || "").trim()
+            });
             dirty = true;
           }
         }
@@ -638,6 +661,24 @@ function syncAcceptedConnections() {
 
     if (newlyProcessed.length > 0) {
       saveProcessedIds(processedList.concat(newlyProcessed));
+    }
+
+    if (newlyConnectedRows.length > 0 && PUSH_PROVIDER !== "none") {
+      const notifyRows = PUSH_HIGH_SIGNAL_ONLY
+        ? newlyConnectedRows.filter((r) => isHighSignalRole(r.current, r.matchReason))
+        : newlyConnectedRows;
+      for (const r of notifyRows.slice(0, 5)) {
+        const title = `Accepted: ${r.name}${r.company ? " (" + r.company + ")" : ""}`;
+        const body = r.current || "Open Referral Queue to draft & send your DM.";
+        sendPushNotification(title, body, r.profileUrl);
+      }
+      if (notifyRows.length > 5) {
+        sendPushNotification(
+          `${notifyRows.length} high-signal connections accepted!`,
+          notifyRows.map((r) => r.name).slice(0, 5).join(", ") + "…",
+          ""
+        );
+      }
     }
 
     Logger.log(
@@ -692,4 +733,77 @@ function removeAcceptedSyncTriggers() {
 function resetSyncState() {
   PropertiesService.getScriptProperties().deleteProperty(PROCESSED_IDS_PROP);
   Logger.log("Cleared processed message ID cache.");
+}
+
+// ---------- Optional Zero-Email Phone Push Alerts (ntfy / Telegram / Discord) ----------
+
+function isHighSignalRole(currentRole, matchReason) {
+  const combined = `${currentRole || ""} ${matchReason || ""}`;
+  return HIGH_SIGNAL_ROLE_RE.test(combined);
+}
+
+function sendPushNotification(title, message, profileUrl) {
+  const provider = String(PUSH_PROVIDER || "none").toLowerCase().trim();
+  if (provider === "none") return { ok: false, reason: "disabled" };
+
+  try {
+    if (provider === "ntfy") {
+      const topic = String(NTFY_TOPIC || "").trim();
+      if (!topic) return { ok: false, reason: "missing_ntfy_topic" };
+      const headers = { Title: String(title || "LinkedIn Accepted").slice(0, 120), Priority: "4" };
+      if (profileUrl) headers.Click = profileUrl;
+      const res = UrlFetchApp.fetch(`https://ntfy.sh/${encodeURIComponent(topic)}`, {
+        method: "post",
+        contentType: "text/plain; charset=utf-8",
+        headers,
+        payload: String(message || ""),
+        muteHttpExceptions: true
+      });
+      return { ok: res.getResponseCode() < 300, status: res.getResponseCode() };
+    }
+
+    if (provider === "telegram") {
+      const token = String(TELEGRAM_BOT_TOKEN || "").trim();
+      const chatId = String(TELEGRAM_CHAT_ID || "").trim();
+      if (!token || !chatId) return { ok: false, reason: "missing_telegram_config" };
+      const text = profileUrl ? `${title}\n${message}\n${profileUrl}` : `${title}\n${message}`;
+      const res = UrlFetchApp.fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: "post",
+        contentType: "application/json",
+        payload: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+        muteHttpExceptions: true
+      });
+      return { ok: res.getResponseCode() < 300, status: res.getResponseCode() };
+    }
+
+    if (provider === "discord") {
+      const hook = String(DISCORD_WEBHOOK_URL || "").trim();
+      if (!hook) return { ok: false, reason: "missing_discord_webhook" };
+      const content = profileUrl
+        ? `**${title}**\n${message}\n<${profileUrl}>`
+        : `**${title}**\n${message}`;
+      const res = UrlFetchApp.fetch(hook, {
+        method: "post",
+        contentType: "application/json",
+        payload: JSON.stringify({ content }),
+        muteHttpExceptions: true
+      });
+      return { ok: res.getResponseCode() < 300, status: res.getResponseCode() };
+    }
+
+    return { ok: false, reason: `unknown_provider:${provider}` };
+  } catch (err) {
+    Logger.log("Push error: %s", err && err.message ? err.message : err);
+    return { ok: false, reason: String(err && err.message ? err.message : err) };
+  }
+}
+
+function testPushNotification() {
+  const res = sendPushNotification(
+    "LinkedIn Referral Sync — Test",
+    "High-signal phone push alerts are working (zero inbox clutter).",
+    "https://www.linkedin.com/"
+  );
+  Logger.log("Push test result: %s", JSON.stringify(res));
+  return res;
 }

@@ -3,6 +3,7 @@ const DM_SETTINGS_KEY = "lrc_dm_settings";
 const DM_STATE_KEY = "lrc_dm_state";
 const RESUME_KEY = "lrc_resume_pdf";
 const WATCHER_STATE_KEY = "lrc_watcher_state";
+const CHAT_STATE_KEY = "lrc_company_chat_state";
 
 const DEFAULT_DM_SETTINGS = {
   delayHours: 3,
@@ -15,7 +16,11 @@ const DEFAULT_DM_SETTINGS = {
   geminiPrompt: "",
   watcherEnabled: true,
   watcherIntervalMin: 5,
-  autoPrepareMode: "notify"
+  autoPrepareMode: "notify",
+  maxProfilesPerChat: 6,
+  autoDeleteChatAtLimit: true,
+  dailyCompanyCap: 3,
+  useWorkerWindow: true
 };
 
 const PROFILES_DB_NAME = "lrc_profiles_db";
@@ -191,16 +196,34 @@ async function refreshProfilesDirUi() {
   }
 
   clearBtn.hidden = false;
+  const qBanner = $("folderPermBanner");
+  const qBannerText = $("folderPermText");
   if (perm === "granted") {
     infoEl.textContent = `Direct save enabled ✓ Folder: "${handle.name}" (<Name - Company>.pdf)`;
     infoEl.className = "inline-note ok mt-sm";
     reconnectBtn.hidden = true;
+    if (qBanner) qBanner.hidden = true;
   } else {
     infoEl.textContent = `Selected folder: "${handle.name}" — click Reconnect Folder to grant write access after browser restart.`;
     infoEl.className = "inline-note mt-sm";
     reconnectBtn.hidden = false;
+    if (qBanner) {
+      qBanner.hidden = false;
+      if (qBannerText) {
+        qBannerText.innerHTML = `<strong>Profiles folder "${handle.name}" disconnected after restart</strong> — PDFs are falling back to <code>Downloads\\Profiles\\</code> until reconnected.`;
+      }
+    }
   }
 }
+
+$("btnBannerReconnectFolder").addEventListener("click", async () => {
+  const handle = await idbGetProfilesHandle();
+  if (!handle) return;
+  try {
+    await handle.requestPermission({ mode: "readwrite" });
+  } catch {}
+  await refreshProfilesDirUi();
+});
 
 $("btnPickProfilesDir").addEventListener("click", async () => {
   if (typeof window.showDirectoryPicker !== "function") return;
@@ -291,13 +314,30 @@ function renderWatcherStatus(state) {
   }
 }
 
+function renderChatCounters(map) {
+  const el = $("chatCountersInfo");
+  if (!el) return;
+  const entries = map && typeof map === "object" ? Object.values(map) : [];
+  const limit = Math.max(1, Math.min(20, Number(dmSettings.maxProfilesPerChat || 6)));
+  if (!entries.length) {
+    el.textContent = `Active numbered chats: none yet (rotates & deletes every ${limit} profiles).`;
+    return;
+  }
+  const summary = entries
+    .slice(0, 8)
+    .map((e) => `${e.label || "Company"} #${e.chatNumber || 1} (${e.count || 0}/${limit})`)
+    .join(" • ");
+  el.textContent = `Active numbered chats: ${summary}`;
+}
+
 async function loadAllSettings() {
   const data = await chrome.storage.local.get([
     SETTINGS_KEY,
     DM_SETTINGS_KEY,
     RESUME_KEY,
     DM_STATE_KEY,
-    WATCHER_STATE_KEY
+    WATCHER_STATE_KEY,
+    CHAT_STATE_KEY
   ]);
   extSettings = data[SETTINGS_KEY] || {};
   const savedDm = data[DM_SETTINGS_KEY] || {};
@@ -328,6 +368,10 @@ async function loadAllSettings() {
   $("autoPrepareMode").value = ["notify", "auto_draft", "auto_prefill"].includes(dmSettings.autoPrepareMode)
     ? dmSettings.autoPrepareMode
     : "notify";
+  $("maxProfilesPerChat").value = Math.max(1, Math.min(20, Number(dmSettings.maxProfilesPerChat || 6)));
+  $("autoDeleteChatAtLimit").checked = dmSettings.autoDeleteChatAtLimit !== false;
+  $("dailyCompanyCap").value = Math.max(1, Math.min(20, Number(dmSettings.dailyCompanyCap || 3)));
+  $("useWorkerWindow").checked = dmSettings.useWorkerWindow !== false;
 
   $("cfgSheetUrl").textContent = extSettings.sheetUrl || "Not set";
   $("cfgAppsScriptUrl").textContent = extSettings.appsScriptUrl || "Not set";
@@ -349,6 +393,7 @@ async function loadAllSettings() {
   renderResumeBadge(data[RESUME_KEY] || null);
   showLiveBanner(data[DM_STATE_KEY] || null);
   renderWatcherStatus(data[WATCHER_STATE_KEY] || null);
+  renderChatCounters(data[CHAT_STATE_KEY] || null);
   checkFileAccess();
   refreshProfilesDirUi();
 }
@@ -364,6 +409,10 @@ function saveAllDmSettings(feedbackElId) {
   const parsedDelay = rawDelay === "" ? 3 : Math.max(0, Number(rawDelay));
   const rawInterval = String($("watcherIntervalMin").value ?? "").trim();
   const parsedInterval = rawInterval === "" ? 5 : Math.max(1, Math.min(60, Number(rawInterval)));
+  const rawMaxChat = String($("maxProfilesPerChat").value ?? "").trim();
+  const parsedMaxChat = rawMaxChat === "" ? 6 : Math.max(1, Math.min(20, Number(rawMaxChat)));
+  const rawCap = String($("dailyCompanyCap").value ?? "").trim();
+  const parsedCap = rawCap === "" ? 3 : Math.max(1, Math.min(20, Number(rawCap)));
 
   dmSettings = {
     delayHours: Number.isFinite(parsedDelay) ? parsedDelay : 3,
@@ -378,7 +427,11 @@ function saveAllDmSettings(feedbackElId) {
     watcherIntervalMin: Number.isFinite(parsedInterval) ? parsedInterval : 5,
     autoPrepareMode: ["notify", "auto_draft", "auto_prefill"].includes($("autoPrepareMode").value)
       ? $("autoPrepareMode").value
-      : "notify"
+      : "notify",
+    maxProfilesPerChat: Number.isFinite(parsedMaxChat) ? parsedMaxChat : 6,
+    autoDeleteChatAtLimit: Boolean($("autoDeleteChatAtLimit").checked),
+    dailyCompanyCap: Number.isFinite(parsedCap) ? parsedCap : 3,
+    useWorkerWindow: Boolean($("useWorkerWindow").checked)
   };
   syncDelayLabels(dmSettings.delayHours);
   chrome.storage.local.set({ [DM_SETTINGS_KEY]: dmSettings }, () => {
@@ -387,13 +440,30 @@ function saveAllDmSettings(feedbackElId) {
       el.hidden = false;
       setTimeout(() => (el.hidden = true), 2500);
     }
-    chrome.storage.local.get([WATCHER_STATE_KEY], (d) => renderWatcherStatus(d[WATCHER_STATE_KEY] || null));
+    chrome.storage.local.get([WATCHER_STATE_KEY, CHAT_STATE_KEY], (d) => {
+      renderWatcherStatus(d[WATCHER_STATE_KEY] || null);
+      renderChatCounters(d[CHAT_STATE_KEY] || null);
+    });
     refreshQueue();
   });
 }
 
 $("btnSaveDmSettings").addEventListener("click", () => saveAllDmSettings("saveMsg"));
 $("btnSaveWatcherSettings").addEventListener("click", () => saveAllDmSettings("watcherSaveMsg"));
+
+$("btnTestGeminiSkill").addEventListener("click", () => {
+  const btn = $("btnTestGeminiSkill");
+  btn.disabled = true;
+  btn.textContent = "Testing…";
+  chrome.runtime.sendMessage({ type: "TEST_GEMINI_SKILL" }, () => {
+    btn.disabled = false;
+    btn.textContent = "Test Gemini Skill";
+  });
+});
+
+$("btnResetChatCounters").addEventListener("click", () => {
+  chrome.runtime.sendMessage({ type: "RESET_CHAT_COUNTERS" }, () => renderChatCounters({}));
+});
 
 $("btnCheckWatcherNow").addEventListener("click", () => {
   const btn = $("btnCheckWatcherNow");
@@ -444,8 +514,60 @@ $("btnClearResume").addEventListener("click", () => {
   });
 });
 
+// ---------- Priority Scoring & Same-Company Daily Throttle ----------
+function normalizeCompanyKey(company) {
+  return String(company || "")
+    .toLowerCase()
+    .replace(/\b(?:internet|india|pvt\.?\s*ltd\.?|private\s+limited|limited|ltd\.?)\b/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function getRolePriority(item) {
+  const txt = `${item.current || ""} ${item.matchReason || ""}`.toLowerCase();
+  if (/\b(hr|human resource|talent acquisition|recruiter|recruiting|recruitment|hrbp|people partner|hiring manager|campus hiring|university recruiting)\b/.test(txt)) {
+    return { score: 400, label: "P1 • HR/HM", cls: "prio-high" };
+  }
+  if (/\b(analytics manager|data science manager|business manager|product manager|engineering manager|program manager|project manager|operations manager|manager)\b/.test(txt)) {
+    return { score: 300, label: "P2 • Manager", cls: "prio-med" };
+  }
+  if (/\b(director|head|vp|avp|svp|vice president|chief|principal|lead|architect|staff)\b/.test(txt)) {
+    return { score: 200, label: "P3 • Lead/Dir", cls: "prio-med" };
+  }
+  return { score: 100, label: "", cls: "" };
+}
+
+function computeSentTodayByCompany(doneItems) {
+  const counts = new Map();
+  const now = new Date();
+  const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+  for (const item of doneItems || []) {
+    if (String(item.dmStatus || "").trim().toLowerCase() !== "sent") continue;
+    if (!item.dmSentAt) continue;
+    const d = new Date(item.dmSentAt);
+    if (Number.isNaN(d.getTime())) continue;
+    const k = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+    if (k !== todayKey) continue;
+    const compKey = normalizeCompanyKey(item.company);
+    if (!compKey) continue;
+    counts.set(compKey, (counts.get(compKey) || 0) + 1);
+  }
+  return counts;
+}
+
+function sortDueByPriority(items) {
+  return [...items].sort((a, b) => {
+    const pa = getRolePriority(a).score;
+    const pb = getRolePriority(b).score;
+    if (pb !== pa) return pb - pa;
+    const ta = a.connectedAt ? Date.parse(a.connectedAt) : 0;
+    const tb = b.connectedAt ? Date.parse(b.connectedAt) : 0;
+    return (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0);
+  });
+}
+
 // ---------- Queue Rendering ----------
-function makePersonCard(item, bucket) {
+function makePersonCard(item, bucket, sentTodayMap) {
   const card = document.createElement("div");
   card.className = "card person-card";
 
@@ -471,6 +593,29 @@ function makePersonCard(item, bucket) {
   info.appendChild(link);
   info.appendChild(meta);
 
+  const pillWrap = document.createElement("div");
+  pillWrap.className = "pill-group";
+
+  if (bucket === "due") {
+    const prio = getRolePriority(item);
+    if (prio.label) {
+      const pBadge = document.createElement("span");
+      pBadge.className = `pill ${prio.cls}`;
+      pBadge.textContent = prio.label;
+      pillWrap.appendChild(pBadge);
+    }
+    const compKey = normalizeCompanyKey(item.company);
+    const sentToday = compKey && sentTodayMap ? (sentTodayMap.get(compKey) || 0) : 0;
+    const cap = Math.max(1, Math.min(20, Number(dmSettings.dailyCompanyCap || 3)));
+    if (sentToday > 0) {
+      const cBadge = document.createElement("span");
+      cBadge.className = sentToday >= cap ? "pill cap-warn" : "pill cap-info";
+      cBadge.textContent = sentToday >= cap ? `⚠ ${sentToday}/${cap} today` : `${sentToday}/${cap} today`;
+      cBadge.title = `${sentToday} DM(s) already sent to ${item.company || "this company"} today (daily cap: ${cap}).`;
+      pillWrap.appendChild(cBadge);
+    }
+  }
+
   const pill = document.createElement("span");
   pill.className = "pill";
   if (bucket === "due") {
@@ -492,8 +637,9 @@ function makePersonCard(item, bucket) {
     pill.textContent = item.dmStatus || "Done";
   }
 
+  pillWrap.appendChild(pill);
   top.appendChild(info);
-  top.appendChild(pill);
+  top.appendChild(pillWrap);
   card.appendChild(top);
 
   let textarea = null;
@@ -593,10 +739,21 @@ function makePersonCard(item, bucket) {
 }
 
 function renderQueue() {
-  $("countDue").textContent = queueData.due.length;
+  const sortedDue = sortDueByPriority(queueData.due);
+  const sentTodayMap = computeSentTodayByCompany(queueData.done);
+  queueData.due = sortedDue;
+
+  $("countDue").textContent = sortedDue.length;
   $("countWaiting").textContent = queueData.waiting.length;
   $("countDone").textContent = queueData.done.length;
-  $("btnRunNext").disabled = busy || queueData.due.length === 0;
+  $("btnRunNext").disabled = busy || sortedDue.length === 0;
+  const batchBtn = $("btnBatchPrepare");
+  const batchInput = $("batchCount");
+  if (batchBtn && batchInput) {
+    const n = Math.max(1, Math.min(20, Number(batchInput.value || 5)));
+    batchBtn.textContent = `Prepare Next ${n}`;
+    batchBtn.disabled = busy || sortedDue.length === 0;
+  }
 
   const renderList = (elId, items, bucket, emptyText) => {
     const wrap = $(elId);
@@ -609,11 +766,11 @@ function renderQueue() {
       return;
     }
     for (const item of items) {
-      wrap.appendChild(makePersonCard(item, bucket));
+      wrap.appendChild(makePersonCard(item, bucket, sentTodayMap));
     }
   };
 
-  renderList("listDue", queueData.due, "due", "No contacts are due right now.");
+  renderList("listDue", sortedDue, "due", "No contacts are due right now.");
   renderList(
     "listWaiting",
     queueData.waiting,
@@ -724,11 +881,65 @@ $("btnRunNext").addEventListener("click", () => {
   else runPipelineFor(first);
 });
 
+$("batchCount").addEventListener("input", () => {
+  const n = Math.max(1, Math.min(20, Number($("batchCount").value || 5)));
+  $("btnBatchPrepare").textContent = `Prepare Next ${n}`;
+});
+
+$("btnBatchPrepare").addEventListener("click", () => {
+  const n = Math.max(1, Math.min(20, Number($("batchCount").value || 5)));
+  const respectCap = Boolean($("batchRespectCap").checked);
+  const cap = Math.max(1, Math.min(20, Number(dmSettings.dailyCompanyCap || 3)));
+  const sentTodayMap = computeSentTodayByCompany(queueData.done);
+  const tempCounts = new Map(sentTodayMap);
+
+  const selected = [];
+  for (const item of sortDueByPriority(queueData.due)) {
+    if (selected.length >= n) break;
+    const dmLower = String(item.dmStatus || "").trim().toLowerCase();
+    if (dmLower === "pre-filled") continue;
+    if (respectCap) {
+      const ck = normalizeCompanyKey(item.company);
+      const used = ck ? (tempCounts.get(ck) || 0) : 0;
+      if (ck && used >= cap) continue;
+      if (ck) tempCounts.set(ck, used + 1);
+    }
+    selected.push({
+      profileUrl: item.profileUrl,
+      name: item.name,
+      company: item.company || "",
+      current: item.current || ""
+    });
+  }
+
+  if (selected.length === 0) {
+    $("queueError").hidden = false;
+    $("queueError").textContent = respectCap
+      ? `All eligible due contacts hit today's daily company cap (${cap}). Uncheck "Cap" to override.`
+      : "No un-prepared due contacts found for batch.";
+    return;
+  }
+
+  $("queueError").hidden = true;
+  chrome.runtime.sendMessage({ type: "RUN_BATCH_PREPARE", items: selected, draftOnly: false }, (res) => {
+    if (res && res.ok) {
+      showLiveBanner({
+        status: "running",
+        step: `Batch queued (${res.added} contact${res.added === 1 ? "" : "s"})`,
+        message: "Running sequentially in your Worker Window with 8–15s safe cooldowns. Pauses on any check."
+      });
+    }
+  });
+});
+
 // Live status updates from background.js
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
   if (changes[DM_STATE_KEY]) {
     showLiveBanner(changes[DM_STATE_KEY].newValue || null);
+  }
+  if (changes[CHAT_STATE_KEY]) {
+    renderChatCounters(changes[CHAT_STATE_KEY].newValue || null);
   }
   if (changes[WATCHER_STATE_KEY]) {
     const prev = changes[WATCHER_STATE_KEY].oldValue || {};

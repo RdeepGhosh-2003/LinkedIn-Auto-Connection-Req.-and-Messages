@@ -633,8 +633,10 @@
     }
   }
 
-  async function openOrCreateCompanyChat(companyName, notebookName, notebookUrl) {
+  async function openOrCreateCompanyChat(companyName, notebookName, notebookUrl, options = {}) {
     const cleanCompany = cleanText(companyName);
+    const forceNewChat = Boolean(options.forceNewChat);
+    const exactTitle = Boolean(options.exactTitle);
     if (!cleanCompany) {
       return { ok: true, created: true, matched: false, title: "", reason: "no_company_name" };
     }
@@ -652,10 +654,31 @@
       }
     }
 
+    // Starting a brand-new numbered chat (e.g. "Flipkart #1", "Flipkart #2"): stay on notebook home!
+    if (forceNewChat) {
+      if (!isOnTargetNotebook(notebookName, notebookUrl)) {
+        const nbCheck = await ensureNotebook(notebookName, notebookUrl);
+        if (!nbCheck.ok) return nbCheck;
+      }
+      return { ok: true, created: true, matched: false, title: cleanCompany, forcedNew: true };
+    }
+
+    const findMatchingRow = () => {
+      const found = findCompanyChatRow(cleanCompany);
+      if (!found) return null;
+      if (exactTitle) {
+        const gotNorm = normalizeName(found.title);
+        const wantNorm = normalizeName(cleanCompany);
+        // Strictly match "Flipkart #1" so we never collide with "Flipkart #10" or old unnumbered "Flipkart"
+        if (gotNorm !== wantNorm) return null;
+      }
+      return found;
+    };
+
     // Wait briefly for Past chats list to hydrate
     let match = null;
     for (let i = 0; i < 10; i++) {
-      match = findCompanyChatRow(cleanCompany);
+      match = findMatchingRow();
       if (match) break;
       await sleep(400);
     }
@@ -670,7 +693,7 @@
         if (moreBtn) {
           moreBtn.click();
           await sleep(800);
-          match = findCompanyChatRow(cleanCompany);
+          match = findMatchingRow();
         }
       }
     }
@@ -1065,6 +1088,76 @@
     }
   }
 
+  async function tryDeleteCurrentChat(expectedTitle = "") {
+    try {
+      const curPath = (location.pathname || "").replace(/\/+$/, "");
+      // Safety guard: only delete an active open chat (never notebook home or sidebar pinned items)
+      if (!/\/(?:app|notebook\/[^/]+)\/[a-zA-Z0-9_-]+$/i.test(curPath)) {
+        return { deleted: false, reason: "not_on_open_chat_url" };
+      }
+
+      const headerCandidates = Array.from(
+        document.querySelectorAll(
+          'conversation-actions-icon button[aria-label*="conversation actions" i], button[aria-label="Open menu for conversation actions."], header button[aria-label*="conversation actions" i], header button[aria-label*="chat options" i], header button[aria-label*="More options" i], main header button[aria-label*="More" i]'
+        )
+      ).filter((btn) => isVisible(btn) && !isInSidebar(btn));
+
+      const moreBtn = headerCandidates[0] || null;
+      if (!moreBtn) {
+        return { deleted: false, reason: "active_chat_menu_not_found" };
+      }
+
+      const beforeUrl = location.href;
+      moreBtn.click();
+      await sleep(450);
+
+      const items = getOpenOverlayItems();
+      const deleteItem = items.find(
+        (el) =>
+          /^delete(\s+chat|\s+conversation)?$/i.test(cleanText(el.innerText || el.textContent)) ||
+          /\bdelete\b/i.test(cleanText(el.getAttribute("aria-label") || ""))
+      );
+      if (!deleteItem) {
+        closeOpenMenuOverlay();
+        return { deleted: false, reason: "delete_item_not_found" };
+      }
+
+      deleteItem.click();
+      await sleep(500);
+
+      // Confirm deletion inside Gemini's modal dialog
+      const dialogs = Array.from(
+        document.querySelectorAll('[role="dialog"], mat-dialog-container, .cdk-overlay-pane')
+      ).filter(isVisible);
+      const confirmDialog = dialogs.find((d) => /\bdelete\b/i.test(cleanText(d.innerText || d.textContent))) || dialogs[0];
+      if (!confirmDialog) {
+        return { deleted: false, reason: "delete_confirm_dialog_not_found" };
+      }
+
+      const confirmBtn = Array.from(confirmDialog.querySelectorAll("button")).find((b) => {
+        if (!isVisible(b) || b.disabled) return false;
+        const txt = cleanText(b.innerText || b.textContent);
+        return /^delete(\s+chat|\s+conversation)?$/i.test(txt);
+      });
+      if (!confirmBtn) {
+        closeOpenMenuOverlay();
+        return { deleted: false, reason: "delete_confirm_button_not_found" };
+      }
+
+      confirmBtn.click();
+      for (let i = 0; i < 12; i++) {
+        await sleep(350);
+        if (location.href !== beforeUrl || findPastChatsContainer()) {
+          return { deleted: true, expectedTitle };
+        }
+      }
+      return { deleted: true, expectedTitle, note: "confirm_clicked" };
+    } catch (err) {
+      closeOpenMenuOverlay();
+      return { deleted: false, reason: err.message || "delete_error" };
+    }
+  }
+
   async function uploadPdfFile(file) {
     // 1. Live Gemini DOM already mounts 3 hidden <input type="file" hidden multiple> elements.
     //    Clicking "+" -> "Files" ensures the document upload handler binds to the active input.
@@ -1239,6 +1332,27 @@
       .replace(/,[ \t]*([.!?])/g, "$1")
       .replace(/^[ \t]*,[ \t]*/gm, "");
 
+    // Strip raw Markdown formatting (LinkedIn DMs show ** and * literally!)
+    text = text
+      .replace(/\*\*([^\n*]+?)\*\*/g, "$1")
+      .replace(/__([^\n_]+?)__/g, "$1")
+      .replace(/(^|[\s(])\*([^*\n]+?)\*(?=$|[\s.,!?;:)])/g, "$1$2")
+      .replace(/`([^`\n]+?)`/g, "$1");
+
+    // Strip trailing AI assistant meta chatter lines (e.g. "Let me know if you want a shorter version!")
+    const metaFooterRe =
+      /^(?:let me know if you(?:'d| would)?\s+(?:like|want)|hope this helps|feel free to (?:adjust|tweak|edit|let me know)|would you like me to|want me to (?:shorten|tweak|adjust|rewrite)|note:|tip:|word count:|character count:|\(word count|\(\d+\s+words?\))/i;
+    const cleanedLines = text.split("\n");
+    while (cleanedLines.length > 1) {
+      const tail = cleanedLines[cleanedLines.length - 1].trim();
+      if (!tail || metaFooterRe.test(tail)) {
+        cleanedLines.pop();
+      } else {
+        break;
+      }
+    }
+    text = cleanedLines.join("\n").trim();
+
     // Normalize curly quotes/apostrophes to plain keyboard characters
     text = text
       .replace(/[’‘]/g, "'")
@@ -1251,6 +1365,54 @@
       .join("\n")
       .replace(/\n{3,}/g, "\n\n")
       .trim();
+  }
+
+  function validateOutreachReply(text, targetName = "", targetCompany = "") {
+    const warnings = [];
+    const blockingIssues = [];
+    const clean = String(text || "").trim();
+
+    // 1. Unfilled placeholder tokens like [Your Name], [Job ID], [Company], <Role>
+    const placeholderMatches = clean.match(/\[[A-Za-z][^\]\n]{1,40}\]/g) || [];
+    const filteredPlaceholders = placeholderMatches.filter((m) => !/^\[(?:power bi|sql|excel)\]$/i.test(m));
+    if (filteredPlaceholders.length > 0) {
+      blockingIssues.push(`Unfilled placeholder(s) found: ${filteredPlaceholders.slice(0, 3).join(", ")}`);
+    }
+
+    // 2. First-name sanity check (prevents sending Brijesh's draft to Rahul!)
+    const targetFirst = cleanText(targetName)
+      .replace(/^(mr|ms|mrs|dr)\.?\s+/i, "")
+      .split(/\s+/)[0] || "";
+    if (targetFirst.length >= 2) {
+      const greetMatch = clean.match(/^(?:hi|hello|hey|dear)\s+([A-Za-z][A-Za-z'-]{1,30})(?=[\s,!.:]|$)/i);
+      if (greetMatch) {
+        const greeted = greetMatch[1].toLowerCase();
+        const expected = targetFirst.toLowerCase();
+        if (greeted !== expected && !expected.startsWith(greeted) && !greeted.startsWith(expected)) {
+          blockingIssues.push(
+            `Greeting says "${greetMatch[1]}" instead of "${targetFirst}" (possible context bleed).`
+          );
+        }
+      }
+    }
+
+    // 3. Company mismatch warning (soft warning since some teams use subsidiaries like Cleartrip/Myntra)
+    const cleanComp = cleanText(targetCompany);
+    if (cleanComp && cleanComp.length >= 3 && !new RegExp(escapeRegExp(cleanComp), "i").test(clean)) {
+      warnings.push(`Draft does not mention "${cleanComp}".`);
+    }
+
+    // 4. Length check (short 3-4 line referral DMs convert best)
+    if (clean.length > 650) {
+      warnings.push(`Draft is ${clean.length} chars (>650) — consider trimming for higher reply rate.`);
+    }
+
+    // 5. Leftover raw Markdown check
+    if (/\*\*|__/.test(clean)) {
+      warnings.push("Leftover Markdown characters (** or __) detected.");
+    }
+
+    return { ok: blockingIssues.length === 0, warnings, blockingIssues };
   }
 
   function extractCleanReplyText(rawFallback, pdfFilename = "") {
@@ -1363,6 +1525,9 @@
       gemName,
       promptText,
       company,
+      chatTitleOverride,
+      forceNewChat,
+      targetName,
       notebookName,
       notebookUrl,
       modelName,
@@ -1375,6 +1540,7 @@
     const targetNotebook = cleanText(notebookName || "Referrals !");
     const targetNotebookUrl = cleanText(notebookUrl || "");
     const targetCompany = cleanText(company || "");
+    const desiredChatTitle = cleanText(chatTitleOverride || targetCompany);
     const targetModel = cleanText(modelName || "Neon");
     const targetThinking = cleanText(thinkingLevel || "High");
     const targetSkill = cleanText(gemName || "linkedin-outreach-drafter");
@@ -1390,8 +1556,11 @@
       return { ok: false, error: nbStatus.error };
     }
 
-    // 2. Open existing chat matching company name under Past chats, or stay on notebook home to create one
-    const chatStatus = await openOrCreateCompanyChat(targetCompany, targetNotebook, targetNotebookUrl);
+    // 2. Open existing numbered chat (e.g. "Flipkart #1") or create a brand-new numbered chat on notebook home
+    const chatStatus = await openOrCreateCompanyChat(desiredChatTitle, targetNotebook, targetNotebookUrl, {
+      forceNewChat: Boolean(forceNewChat),
+      exactTitle: Boolean(chatTitleOverride)
+    });
     if (!chatStatus.ok) {
       return { ok: false, error: chatStatus.error };
     }
@@ -1460,17 +1629,19 @@
     }
 
     const reply = await waitForReply(beforeCount, 150000, initialLastText);
+    let validation = { ok: true, warnings: [], blockingIssues: [] };
     if (reply.ok && reply.text) {
       const cleaned = extractCleanReplyText(reply.text, pdfFilename);
       if (cleaned) {
         reply.text = cleaned;
       }
+      validation = validateOutreachReply(reply.text, targetName || "", targetCompany);
     }
 
-    // 6. Best-effort rename of newly created chat to the exact company name (non-fatal)
+    // 6. Best-effort rename of newly created chat to its numbered company title (e.g. "Flipkart #1")
     let renameNote = "";
-    if (reply.ok && chatStatus.created && targetCompany) {
-      const renameRes = await tryRenameCurrentChat(targetCompany);
+    if (reply.ok && chatStatus.created && desiredChatTitle) {
+      const renameRes = await tryRenameCurrentChat(desiredChatTitle);
       if (!renameRes.renamed) {
         renameNote = renameRes.reason || "";
       }
@@ -1480,11 +1651,65 @@
       ...reply,
       notebook: targetNotebook,
       chatCreated: Boolean(chatStatus.created),
-      chatTitle: chatStatus.title || targetCompany,
+      chatTitle: chatStatus.title || desiredChatTitle,
       modelConfirmed: `${targetModel} ${targetThinking}`,
       renameNote,
       gemSelected: gemStatus.selected,
-      gemNote: gemStatus.reason || ""
+      gemNote: gemStatus.reason || "",
+      validation
+    };
+  }
+
+  async function runSelfCheck(payload) {
+    const steps = { login: false, notebook: false, model: false, skill: false };
+    const block = detectLoginOrBlock();
+    if (block) {
+      return { ok: false, blocked: true, steps, error: block };
+    }
+    steps.login = true;
+
+    const targetNotebook = cleanText((payload && payload.notebookName) || "Referrals !");
+    const targetNotebookUrl = cleanText((payload && payload.notebookUrl) || "");
+    const targetModel = cleanText((payload && payload.modelName) || "Neon");
+    const targetThinking = cleanText((payload && payload.thinkingLevel) || "High");
+    const targetSkill = cleanText((payload && payload.gemName) || "linkedin-outreach-drafter");
+
+    const editorInitial = await waitForEditor(20000);
+    if (!editorInitial) {
+      return { ok: false, steps, error: "Gemini prompt box did not load in time." };
+    }
+
+    const nbStatus = await ensureNotebook(targetNotebook, targetNotebookUrl);
+    if (!nbStatus.ok) {
+      return { ok: false, steps, error: nbStatus.error };
+    }
+    steps.notebook = true;
+
+    const modelStatus = await ensureModelAndThinkingLevel(targetModel, targetThinking);
+    if (!modelStatus.ok) {
+      return { ok: false, steps, error: modelStatus.error };
+    }
+    steps.model = true;
+
+    const activeEditor = findEditor() || editorInitial;
+    const gemStatus = await invokeSkillViaAtMention(activeEditor, targetSkill);
+    if (!gemStatus.selected) {
+      return { ok: false, steps, error: gemStatus.reason || `Could not attach "@${targetSkill}" chip.` };
+    }
+    steps.skill = true;
+
+    // Clean up test chip so the notebook editor is left spotless (never clicks Send!)
+    try {
+      const cleanupEditor = findEditor() || activeEditor;
+      focusEditor(cleanupEditor);
+      document.execCommand("selectAll", false, null);
+      document.execCommand("delete", false, null);
+    } catch {}
+
+    return {
+      ok: true,
+      steps,
+      message: `Verified: ${targetNotebook} • ${targetModel} ${targetThinking} • @${targetSkill} chip OK!`
     };
   }
 
@@ -1498,6 +1723,20 @@
 
     if (msg.type === "GEMINI_GENERATE_FROM_PDF") {
       generateFromPdf(msg)
+        .then(sendResponse)
+        .catch((err) => sendResponse({ ok: false, error: err.message }));
+      return true;
+    }
+
+    if (msg.type === "GEMINI_DELETE_CURRENT_CHAT") {
+      tryDeleteCurrentChat(msg.expectedTitle || "")
+        .then(sendResponse)
+        .catch((err) => sendResponse({ deleted: false, reason: err.message }));
+      return true;
+    }
+
+    if (msg.type === "GEMINI_SELF_CHECK") {
+      runSelfCheck(msg)
         .then(sendResponse)
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;

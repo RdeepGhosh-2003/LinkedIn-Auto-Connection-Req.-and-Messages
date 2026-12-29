@@ -108,7 +108,7 @@ Review & 1-click Send (never auto-sends DMs!)
 
 ```text
 linkedin-referral-connector/
-├── manifest.json                 # Manifest V3 config (v1.7.0)
+├── manifest.json                 # Manifest V3 config (v1.8.0)
 ├── background.js                 # Service worker: Apps Script sync, PDF capture & pipeline orchestration
 ├── content.js                    # LinkedIn People/Company card parser & safe Connect runner
 ├── linkedin_dm.js                # LinkedIn Save to PDF + DM pre-fill & Resume PDF attach
@@ -134,6 +134,7 @@ linkedin-referral-connector/
 - **2026-12-24** — Clean Gemini outreach replies (strip `Detected Persona:` preamble, inline `.pdf` citations, replace em/en-dashes and curly quotes), 2-column Queue dashboard layout, and strip `<Name> and N other mutual connection(s)` from `Current` role across `content.js`, `defaults.js`, and `Code.gs`.
 - **2026-12-25** — Added `.gitignore` (protecting personal profile PDFs & CSV exports) and updated `README.md`.
 - **2026-12-29** — v1.7.0 Live Accepted-Connection Auto-Watcher (`chrome.alarms` + `chrome.notifications`, toolbar due-count badge, first-run baseline seeding, clickable **`Prepare DM + Resume`** toast, and opt-in **Auto-Prepare Draft** / **Auto-Prepare & Pre-fill** sequential modes); dynamic `delayHours` labels (supports `0h` instant mode) and **Check Now** / **Test Notification** controls in Setup.
+- **2026-12-29 (v1.8.0)** — Persistent `lrc_auto_queue` (survives MV3 restarts), numbered Gemini chat rotation (`Company #1`, `#2`…) with auto-delete after Nth profile (default `6`, strictly after saving draft to Sheets), draft safety gate (Markdown stripping, trailing meta cleanup, `[placeholder]` & first-name mismatch blocking, >650-char warning), `draftMessage` wipe guard, **auto-`Mark Sent`** on LinkedIn Send click, **Queue priority sorting** (`HR/HM` → `Manager` → `Lead/Dir`) + **daily same-company cap warning**, **dedicated unfocused Worker Window**, **Batch `Prepare Next N`** mode, Queue **`Profiles` folder reconnect banner**, **1-click Gemini Skill Self-Check**, optional **high-signal phone push** (`ntfy` / `Telegram` / `Discord`) in `Code.gs`, and [`SUGGESTIONS_FOR_UPDATE.md`](./SUGGESTIONS_FOR_UPDATE.md).
 
 ---
 

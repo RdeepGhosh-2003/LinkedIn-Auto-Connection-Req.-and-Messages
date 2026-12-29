@@ -62,6 +62,10 @@
     <!-- QUEUE TAB -->
     <main id="tab-queue" class="panel active">
       <div id="setupWarning" class="alert warn" hidden></div>
+      <div id="folderPermBanner" class="alert warn banner-flex" hidden>
+        <span id="folderPermText"><strong>Profiles folder disconnected</strong> — reconnect so PDFs keep saving into your unified folder instead of <code>Downloads\Profiles\</code>.</span>
+        <button id="btnBannerReconnectFolder" class="btn btn-primary btn-sm">Reconnect Folder</button>
+      </div>
       <div id="queueError" class="alert error" hidden></div>
 
       <section class="section">
@@ -70,7 +74,15 @@
             <h2>Ready to Message (Due Now)</h2>
             <span id="watcherPill" class="pill wait">Watcher: checking…</span>
           </div>
-          <button id="btnRunNext" class="btn btn-primary btn-sm">Run Next Due</button>
+          <div class="batch-controls">
+            <label class="inline-check" title="Skip contacts whose company already reached today's DM warning cap">
+              <input type="checkbox" id="batchRespectCap" checked />
+              <span>Cap</span>
+            </label>
+            <input type="number" id="batchCount" class="batch-num" min="1" max="20" value="5" title="Number of due contacts to prepare sequentially" />
+            <button id="btnBatchPrepare" class="btn btn-secondary btn-sm">Prepare Next 5</button>
+            <button id="btnRunNext" class="btn btn-primary btn-sm">Run Next Due</button>
+          </div>
         </div>
         <div id="listDue" class="card-list">
           <div class="empty">Click <strong>Refresh Queue</strong> to load connected contacts from your Google Sheet.</div>
@@ -172,8 +184,28 @@
           <label class="field-label mt" for="geminiPrompt">Prompt sent with the Profile PDF (optional)</label>
           <textarea id="geminiPrompt" rows="3" placeholder="Leave blank to send only the PDF + @linkedin-outreach-drafter skill chip (no extra prompt text)."></textarea>
 
+          <hr class="divider" />
+          <div class="field-row">
+            <div>
+              <label class="field-label" for="maxProfilesPerChat">Max profiles per Gemini chat</label>
+              <input type="number" id="maxProfilesPerChat" min="1" max="20" step="1" placeholder="6" />
+            </div>
+            <div class="flex-end">
+              <label class="toggle-row compact-toggle" for="autoDeleteChatAtLimit">
+                <input type="checkbox" id="autoDeleteChatAtLimit" />
+                <span>Auto-delete chat after limit</span>
+              </label>
+            </div>
+          </div>
+          <p class="hint">
+            Uses numbered chats (<code>Flipkart #1</code>, <code>Flipkart #2</code>…) to stop cross-profile context bleed. After the last profile's draft is saved to Sheets, the chat is auto-deleted.
+          </p>
+          <div id="chatCountersInfo" class="inline-note mt-sm">Active numbered chats: none yet.</div>
+
           <div class="row-actions mt">
             <button id="btnSaveDmSettings" class="btn btn-primary">Save Settings</button>
+            <button id="btnTestGeminiSkill" class="btn btn-secondary btn-sm">Test Gemini Skill</button>
+            <button id="btnResetChatCounters" class="btn btn-danger-outline btn-sm">Reset Counters</button>
             <span id="saveMsg" class="inline-note ok" hidden>Saved!</span>
           </div>
         </div>
@@ -199,8 +231,20 @@
               </select>
             </div>
           </div>
+          <div class="field-row mt">
+            <div>
+              <label class="field-label" for="dailyCompanyCap">Daily same-company DM cap</label>
+              <input type="number" id="dailyCompanyCap" min="1" max="20" step="1" placeholder="3" />
+            </div>
+            <div class="flex-end">
+              <label class="toggle-row compact-toggle" for="useWorkerWindow">
+                <input type="checkbox" id="useWorkerWindow" />
+                <span>Use unfocused Worker Window</span>
+              </label>
+            </div>
+          </div>
           <p class="hint">
-            Runs while Chrome is open and shows the live due count on the extension icon. Existing due contacts are baselined on the first check (no spam burst). <strong>Auto-Prepare</strong> opens tabs one contact at a time and never auto-clicks Send.
+            Runs while Chrome is open and shows the live due count on the extension icon. Existing due contacts are baselined on the first check (no spam burst). <strong>Worker Window</strong> keeps Auto-Prepare &amp; Batch tabs out of your active tab.
           </p>
           <div class="mode-legend">
             <strong>How the 3 modes work:</strong>

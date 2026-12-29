@@ -608,15 +608,120 @@
     };
   }
 
-  function isSendButtonEnabled(bubble) {
-    const scope = getAttachmentScope(bubble);
-    const btn =
+  const watchedSendScopes = new WeakSet();
+  let activeSendWatch = null;
+
+  function findSendButtonInScope(scope) {
+    return (
       scope.querySelector("button.msg-form__send-button") ||
       Array.from(scope.querySelectorAll('button[type="submit"], button')).find(
         (b) => isVisible(b) && /^send$/i.test(cleanText(b.innerText || b.textContent))
-      );
+      ) ||
+      null
+    );
+  }
+
+  function isSendButtonEnabled(bubble) {
+    const scope = getAttachmentScope(bubble);
+    const btn = findSendButtonInScope(scope);
     if (!btn) return null;
     return !btn.disabled && btn.getAttribute("aria-disabled") !== "true";
+  }
+
+  function armAutoMarkSent(composer, payload) {
+    const profileUrl = payload && payload.profileUrl ? String(payload.profileUrl) : "";
+    if (!profileUrl) return;
+    const scope = getAttachmentScope(composer.bubble);
+    const messageSample = cleanText(payload.message || "").slice(0, 36).toLowerCase();
+    const listEl = scope.querySelector(".msg-s-message-list");
+    const initialHistoryLen = listEl ? (listEl.innerText || "").length : 0;
+
+    activeSendWatch = {
+      profileUrl,
+      appsScriptUrl: payload.appsScriptUrl || "",
+      draftMessage: payload.message || "",
+      profilePdf: payload.profilePdf || "",
+      targetName: payload.targetName || "",
+      bubble: composer.bubble,
+      editor: composer.editor,
+      messageSample,
+      initialHistoryLen,
+      triggered: false
+    };
+
+    if (watchedSendScopes.has(scope)) return;
+    watchedSendScopes.add(scope);
+
+    const verifyAndMarkSent = async () => {
+      const watch = activeSendWatch;
+      if (!watch || watch.triggered) return;
+      watch.triggered = true;
+
+      let sentConfirmed = false;
+      for (let i = 0; i < 8; i++) {
+        await sleep(350);
+        const curText = cleanText(watch.editor ? (watch.editor.innerText || watch.editor.textContent || "") : "");
+        const curList = getAttachmentScope(watch.bubble).querySelector(".msg-s-message-list");
+        const curHistoryText = curList ? (curList.innerText || "").toLowerCase() : "";
+        const editorCleared = curText.length === 0;
+        const historyGrew =
+          curHistoryText.length > watch.initialHistoryLen + 10 ||
+          (watch.messageSample.length >= 10 && curHistoryText.includes(watch.messageSample) && editorCleared);
+        if (editorCleared || historyGrew) {
+          sentConfirmed = true;
+          break;
+        }
+      }
+
+      if (!sentConfirmed) {
+        watch.triggered = false;
+        return;
+      }
+
+      activeSendWatch = null;
+      try {
+        chrome.runtime.sendMessage({
+          type: "AUTO_MARK_SENT",
+          profileUrl: watch.profileUrl,
+          appsScriptUrl: watch.appsScriptUrl,
+          draftMessage: watch.draftMessage,
+          profilePdf: watch.profilePdf,
+          dmSentAt: new Date().toISOString(),
+          name: watch.targetName
+        });
+      } catch {}
+      showBanner(`Sent to ${watch.targetName || "contact"}! Marked Sent in Google Sheet ✓`, "ok");
+    };
+
+    scope.addEventListener(
+      "click",
+      (ev) => {
+        if (!activeSendWatch || activeSendWatch.triggered) return;
+        const target = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+        if (!target) return;
+        const isSendBtn =
+          target.classList.contains("msg-form__send-button") ||
+          /^send$/i.test(cleanText(target.innerText || target.textContent));
+        if (isSendBtn && !target.disabled && target.getAttribute("aria-disabled") !== "true") {
+          verifyAndMarkSent();
+        }
+      },
+      true
+    );
+
+    scope.addEventListener(
+      "keydown",
+      (ev) => {
+        if (!activeSendWatch || activeSendWatch.triggered) return;
+        if (ev.key === "Enter" && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+          const curText = cleanText(activeSendWatch.editor ? (activeSendWatch.editor.innerText || activeSendWatch.editor.textContent || "") : "");
+          if (curText.length > 0 && findSendButtonInScope(scope)) {
+            verifyAndMarkSent();
+          }
+        }
+      },
+      true
+    );
   }
 
   async function fillOpenComposer(payload) {
@@ -668,13 +773,14 @@
     }
 
     const sendButtonEnabled = isSendButtonEnabled(composer.bubble);
+    armAutoMarkSent(composer, payload);
     const bannerMsg = resumeResult.attached
-      ? "Draft + Resume attached! Review and click Send when ready, then mark Sent in Referral Queue."
+      ? "Draft + Resume attached! Click Send — it will auto-mark Sent in your Sheet ✓"
       : resumeBase64
         ? resumeResult.reason === "preview_not_detected"
-          ? "Draft pre-filled! Resume preview was not detected — verify attachment or click the paperclip icon, then Send."
-          : "Draft pre-filled! (Could not auto-attach resume — please click the paperclip icon to attach it, then Send.)"
-        : "Draft pre-filled! Review and click Send when ready, then mark Sent in Referral Queue.";
+          ? "Draft pre-filled! Verify attachment or click paperclip, then Send (auto-marks Sent ✓)."
+          : "Draft pre-filled! Attach resume via paperclip, then Send (auto-marks Sent ✓)."
+        : "Draft pre-filled! Click Send — it will auto-mark Sent in your Sheet ✓";
 
     showBanner(bannerMsg, resumeResult.attached || !resumeBase64 ? "ok" : "info");
     return {

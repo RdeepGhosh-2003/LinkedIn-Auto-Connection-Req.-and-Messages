@@ -229,6 +229,66 @@ body {
   flex-wrap: wrap;
 }
 
+.batch-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.batch-num {
+  width: 58px !important;
+  padding: 5px 8px !important;
+  text-align: center;
+}
+
+.inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.inline-check input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
+}
+
+.banner-flex {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pill-group {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.pill.prio-high { background: #dcfce7; color: #166534; }
+.pill.prio-med { background: #e0f2fe; color: #075985; }
+.pill.cap-warn { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+.pill.cap-info { background: #f1f5f9; color: #475569; }
+
+.flex-end {
+  display: flex;
+  align-items: flex-end;
+  padding-bottom: 6px;
+}
+
+.compact-toggle {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
 .card-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

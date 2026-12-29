@@ -10,6 +10,9 @@ const DM_SETTINGS_KEY = "lrc_dm_settings";
 const RESUME_KEY = "lrc_resume_pdf";
 const WATCHER_STATE_KEY = "lrc_watcher_state";
 const WATCHER_SEEN_KEY = "lrc_watcher_seen";
+const AUTO_QUEUE_KEY = "lrc_auto_queue";
+const CHAT_STATE_KEY = "lrc_company_chat_state";
+const WORKER_WINDOW_KEY = "lrc_worker_window_id";
 const NOTIF_MAP_KEY = "lrc_notif_map";
 const WATCHER_ALARM_NAME = "lrc_acceptance_watcher";
 const MAX_SEEN_URLS = 800;
@@ -26,14 +29,16 @@ const DEFAULT_DM_SETTINGS = {
   geminiPrompt: "",
   watcherEnabled: true,
   watcherIntervalMin: 5,
-  autoPrepareMode: "notify" // "notify" | "auto_draft" | "auto_prefill"
+  autoPrepareMode: "notify", // "notify" | "auto_draft" | "auto_prefill"
+  maxProfilesPerChat: 6,
+  autoDeleteChatAtLimit: true,
+  dailyCompanyCap: 3,
+  useWorkerWindow: true
 };
 
 let watcherCheckInFlight = false;
 let pipelineBusy = false;
 let autoQueueRunning = false;
-const autoPrepareQueue = [];
-const autoQueuedKeys = new Set();
 
 let pendingPdfRename = null;
 
@@ -731,6 +736,34 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
     return true;
   }
+
+  if (msg.type === "AUTO_MARK_SENT") {
+    handleAutoMarkSent(msg)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+
+  if (msg.type === "TEST_GEMINI_SKILL") {
+    runGeminiSkillSelfCheck()
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+
+  if (msg.type === "RUN_BATCH_PREPARE") {
+    enqueueBatchPrepare(msg.items || [], Boolean(msg.draftOnly))
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+
+  if (msg.type === "RESET_CHAT_COUNTERS") {
+    chrome.storage.local.remove([CHAT_STATE_KEY], () => {
+      sendResponse({ ok: true });
+    });
+    return true;
+  }
 });
 
 async function setDmState(patch) {
@@ -1099,6 +1132,9 @@ async function prefillLinkedInTab(tabId, { profileUrl, name, message, resume, ap
 
   const payload = {
     type: "PREFILL_MESSAGE_AND_RESUME",
+    profileUrl: profileUrl || "",
+    appsScriptUrl: appsScriptUrl || "",
+    profilePdf: pdfFilename || "",
     targetName: name || "",
     message: message || "",
     resumeBase64: resume ? resume.base64 : "",
@@ -1143,6 +1179,9 @@ async function prefillLinkedInTab(tabId, { profileUrl, name, message, resume, ap
     try {
       res = await chrome.tabs.sendMessage(tabId, {
         type: "PREFILL_OPEN_COMPOSER",
+        profileUrl: profileUrl || "",
+        appsScriptUrl: appsScriptUrl || "",
+        profilePdf: pdfFilename || "",
         targetName: name || "",
         message: message || "",
         resumeBase64: resume ? resume.base64 : "",
@@ -1158,9 +1197,10 @@ async function prefillLinkedInTab(tabId, { profileUrl, name, message, resume, ap
       const patch = {
         action: "updateDm",
         profileUrl,
-        dmStatus: "Pre-filled",
-        draftMessage: message || ""
+        dmStatus: "Pre-filled"
       };
+      // Guard: never wipe an existing Draft Message in Sheets with an empty string
+      if (message) patch.draftMessage = message;
       if (pdfFilename) patch.profilePdf = pdfFilename;
       await postToAppsScript(appsScriptUrl, patch);
     }
@@ -1292,6 +1332,23 @@ async function runReferralPipeline(msg) {
 
   const expectedPdfFilename = buildProfilePdfFilename(name, company);
 
+  const maxProfilesPerChat = Math.max(1, Math.min(20, Number(dmSettings.maxProfilesPerChat || 6)));
+  const autoDeleteChatAtLimit = dmSettings.autoDeleteChatAtLimit !== false;
+  const useWorkerWindow = Boolean(msg.useWorkerWindow);
+
+  // Compute numbered company chat slot (e.g. "Flipkart #1", rotating & auto-deleting after Nth profile)
+  const companyKey = normalizeCompanyChatKey(company);
+  let chatSlot = null;
+  let chatTitleOverride = "";
+  let forceNewChat = false;
+  let isFinalInChat = false;
+  if (companyKey) {
+    chatSlot = await getNextCompanyChatSlot(companyKey, company, maxProfilesPerChat);
+    chatTitleOverride = chatSlot.title;
+    forceNewChat = chatSlot.count === 0;
+    isFinalInChat = chatSlot.count + 1 >= maxProfilesPerChat;
+  }
+
   // Step 1: Open LinkedIn profile & download PDF
   await setDmState({
     status: "running",
@@ -1301,7 +1358,7 @@ async function runReferralPipeline(msg) {
     name: name || ""
   });
 
-  const profileTab = await chrome.tabs.create({ url: profileUrl, active: true });
+  const profileTab = await createPipelineTab(profileUrl, { useWorkerWindow });
   await waitForTabComplete(profileTab.id, 22000);
   await delay(1600);
   const profileReady = await ensureDmScript(profileTab.id, "DM_PING", "linkedin_dm.js");
@@ -1442,17 +1499,20 @@ async function runReferralPipeline(msg) {
     }
   }
 
-  // Step 3: Open Gemini Notebook ("Referrals !"), open/create company chat, pick Neon High, upload PDF
+  // Step 3: Open Gemini Notebook ("Referrals !"), open/create numbered company chat, pick Neon High, upload PDF
+  const chatLabel = chatTitleOverride
+    ? `${chatTitleOverride} (${chatSlot.count + 1}/${maxProfilesPerChat})`
+    : company || "New chat";
   await setDmState({
     status: "running",
     step: "3/4 Generating message in Gemini",
-    message: `Opening "${notebookName}" → "${company || "New chat"}" (${modelName} ${thinkingLevel})…${savedLocationNote ? ` [${savedLocationNote}]` : ""}`,
+    message: `Opening "${notebookName}" → "${chatLabel}" (${modelName} ${thinkingLevel})…${savedLocationNote ? ` [${savedLocationNote}]` : ""}`,
     profileUrl,
     name: name || "",
     profilePdf: savedPdfFilename
   });
 
-  const geminiTab = await chrome.tabs.create({ url: notebookUrl, active: true });
+  const geminiTab = await createPipelineTab(notebookUrl, { useWorkerWindow });
   await waitForTabComplete(geminiTab.id, 25000);
   await delay(2200);
   const geminiReady = await ensureDmScript(geminiTab.id, "GEMINI_PING", "gemini_content.js");
@@ -1478,6 +1538,9 @@ async function runReferralPipeline(msg) {
       pdfBase64: pdfData.base64,
       pdfFilename: savedPdfFilename,
       company,
+      chatTitleOverride,
+      forceNewChat,
+      targetName: name || "",
       notebookName,
       notebookUrl,
       modelName,
@@ -1502,8 +1565,9 @@ async function runReferralPipeline(msg) {
   }
 
   const draftMessage = gemRes.text.trim();
+  const validation = gemRes.validation || { ok: true, warnings: [], blockingIssues: [] };
 
-  // Save draft to Google Sheet right away so nothing is ever lost
+  // Save draft to Google Sheet FIRST so nothing is ever lost (even before rotating/deleting the chat!)
   if (appsScriptUrl) {
     await postToAppsScript(appsScriptUrl, {
       action: "updateDm",
@@ -1514,6 +1578,60 @@ async function runReferralPipeline(msg) {
     });
   }
 
+  // Rotate numbered chat counter; if this was the Nth (e.g. 6th) profile, auto-delete the chat after saving!
+  let deleteNote = "";
+  if (companyKey && chatSlot) {
+    if (isFinalInChat && autoDeleteChatAtLimit) {
+      let delRes = { deleted: false, reason: "skipped" };
+      try {
+        delRes = await chrome.tabs.sendMessage(geminiTab.id, {
+          type: "GEMINI_DELETE_CURRENT_CHAT",
+          expectedTitle: chatTitleOverride
+        });
+      } catch (err) {
+        delRes = { deleted: false, reason: err.message };
+      }
+      if (delRes && delRes.deleted) {
+        deleteNote = `Auto-deleted "${chatTitleOverride}" after ${maxProfilesPerChat}/${maxProfilesPerChat} profiles.`;
+      } else {
+        deleteNote = `Draft saved, but could not auto-delete "${chatTitleOverride}" (${(delRes && delRes.reason) || "unknown"}).`;
+      }
+    }
+    await advanceCompanyChatSlot(companyKey, chatSlot, maxProfilesPerChat);
+  }
+
+  // Safety gate: stop BEFORE LinkedIn pre-fill if draft has unfilled placeholders or wrong greeting name
+  if (validation && Array.isArray(validation.blockingIssues) && validation.blockingIssues.length > 0) {
+    const issueMsg = validation.blockingIssues.join(" ");
+    try {
+      if (draftOnly && profileTab && profileTab.id) await chrome.tabs.remove(profileTab.id);
+    } catch {}
+    await setDmState({
+      status: "error",
+      step: "Draft saved (safety check paused pre-fill)",
+      message: `Review draft for ${name || "contact"} before sending: ${issueMsg}${deleteNote ? " • " + deleteNote : ""}`,
+      profileUrl,
+      name: name || "",
+      profilePdf: savedPdfFilename,
+      draftMessage
+    });
+    return {
+      ok: false,
+      needsReview: true,
+      validation,
+      draftMessage,
+      profilePdf: savedPdfFilename,
+      savedLocation: savedLocationNote,
+      deleteNote,
+      error: `Safety check paused pre-fill: ${issueMsg}`
+    };
+  }
+
+  const warnSuffix =
+    validation && Array.isArray(validation.warnings) && validation.warnings.length > 0
+      ? ` ⚠️ ${validation.warnings.join(" ")}`
+      : "";
+
   // Optional Auto-Prepare Draft mode: stop before LinkedIn DM compose so user clicks when ready
   if (draftOnly) {
     try {
@@ -1522,7 +1640,7 @@ async function runReferralPipeline(msg) {
     await setDmState({
       status: "draft_ready",
       step: "Draft ready (review & pre-fill)",
-      message: `Saved PDF & generated draft for ${name || "contact"} in Sheet. Click Pre-fill Draft + Resume when ready.`,
+      message: `Saved PDF & generated draft for ${name || "contact"} (${chatLabel}).${deleteNote ? " " + deleteNote : ""}${warnSuffix}`,
       profileUrl,
       name: name || "",
       profilePdf: savedPdfFilename,
@@ -1534,6 +1652,8 @@ async function runReferralPipeline(msg) {
       draftMessage,
       profilePdf: savedPdfFilename,
       savedLocation: savedLocationNote,
+      deleteNote,
+      validation,
       gemNote: gemRes.gemNote || "",
       renameNote: gemRes.renameNote || ""
     };
@@ -1572,7 +1692,7 @@ async function runReferralPipeline(msg) {
     await setDmState({
       status: "error",
       step: "Draft saved (pre-fill paused)",
-      message: `Draft saved to Sheet! ${(prefillRes && prefillRes.error) || "Could not open LinkedIn chat automatically."}`,
+      message: `Draft saved to Sheet! ${(prefillRes && prefillRes.error) || "Could not open LinkedIn chat automatically."}${deleteNote ? " • " + deleteNote : ""}`,
       profileUrl,
       name: name || "",
       profilePdf: savedPdfFilename,
@@ -1585,11 +1705,176 @@ async function runReferralPipeline(msg) {
     draftMessage,
     profilePdf: savedPdfFilename,
     savedLocation: savedLocationNote,
+    deleteNote,
+    validation,
     prefill: prefillRes,
     prefillTabId: profileTab && profileTab.id ? profileTab.id : null,
     gemNote: gemRes.gemNote || "",
     renameNote: gemRes.renameNote || ""
   };
+}
+
+// ---------- Worker Window, Numbered Company Chats, Auto-Mark-Sent & Self-Check ----------
+
+function normalizeCompanyChatKey(company) {
+  return String(company || "")
+    .toLowerCase()
+    .replace(/\b(?:internet|india|pvt\.?\s*ltd\.?|private\s+limited|limited|ltd\.?)\b/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+async function getNextCompanyChatSlot(companyKey, rawCompany, maxProfilesPerChat) {
+  const data = await chrome.storage.local.get([CHAT_STATE_KEY]);
+  const map = data[CHAT_STATE_KEY] && typeof data[CHAT_STATE_KEY] === "object" ? data[CHAT_STATE_KEY] : {};
+  const existing = map[companyKey] || { chatNumber: 1, count: 0, label: String(rawCompany || "").trim() };
+  let chatNumber = Math.max(1, Number(existing.chatNumber || 1));
+  let count = Math.max(0, Number(existing.count || 0));
+  if (count >= maxProfilesPerChat) {
+    chatNumber += 1;
+    count = 0;
+  }
+  const cleanLabel = String(rawCompany || existing.label || "Company").trim();
+  return {
+    chatNumber,
+    count,
+    label: cleanLabel,
+    title: `${cleanLabel} #${chatNumber}`
+  };
+}
+
+async function advanceCompanyChatSlot(companyKey, slot, maxProfilesPerChat) {
+  const data = await chrome.storage.local.get([CHAT_STATE_KEY]);
+  const map = data[CHAT_STATE_KEY] && typeof data[CHAT_STATE_KEY] === "object" ? data[CHAT_STATE_KEY] : {};
+  const nextCount = slot.count + 1;
+  if (nextCount >= maxProfilesPerChat) {
+    map[companyKey] = {
+      chatNumber: slot.chatNumber + 1,
+      count: 0,
+      label: slot.label,
+      updatedAt: new Date().toISOString()
+    };
+  } else {
+    map[companyKey] = {
+      chatNumber: slot.chatNumber,
+      count: nextCount,
+      label: slot.label,
+      updatedAt: new Date().toISOString()
+    };
+  }
+  await chrome.storage.local.set({ [CHAT_STATE_KEY]: map });
+  return map[companyKey];
+}
+
+async function createPipelineTab(url, { useWorkerWindow = false } = {}) {
+  if (!useWorkerWindow || !chrome.windows || !chrome.windows.create) {
+    return chrome.tabs.create({ url, active: true });
+  }
+  const stored = await chrome.storage.local.get([WORKER_WINDOW_KEY]);
+  const savedId = stored[WORKER_WINDOW_KEY];
+  if (savedId) {
+    try {
+      await chrome.windows.get(savedId);
+      return await chrome.tabs.create({ windowId: savedId, url, active: true });
+    } catch {
+      // Window was closed — fall through and create a fresh unfocused Worker Window
+    }
+  }
+  try {
+    const win = await chrome.windows.create({
+      url,
+      focused: false,
+      type: "normal",
+      width: 1280,
+      height: 860
+    });
+    if (win && win.id) {
+      await chrome.storage.local.set({ [WORKER_WINDOW_KEY]: win.id });
+    }
+    const tab = win && Array.isArray(win.tabs) && win.tabs[0] ? win.tabs[0] : null;
+    if (tab && tab.id) return tab;
+  } catch {}
+  return chrome.tabs.create({ url, active: true });
+}
+
+async function handleAutoMarkSent(msg) {
+  const stored = await chrome.storage.local.get([SETTINGS_KEY]);
+  const appsScriptUrl = msg.appsScriptUrl || (stored[SETTINGS_KEY] && stored[SETTINGS_KEY].appsScriptUrl) || "";
+  if (!appsScriptUrl || !msg.profileUrl) {
+    return { ok: false, error: "Missing Apps Script URL or profile URL." };
+  }
+  const patch = {
+    action: "updateDm",
+    profileUrl: msg.profileUrl,
+    dmStatus: "Sent",
+    dmSentAt: msg.dmSentAt || new Date().toISOString()
+  };
+  if (msg.draftMessage) patch.draftMessage = msg.draftMessage;
+  if (msg.profilePdf) patch.profilePdf = msg.profilePdf;
+
+  const res = await postToAppsScript(appsScriptUrl, patch);
+  if (res && res.ok) {
+    await setDmState({
+      status: "ready_to_send",
+      step: "Auto-marked Sent ✓",
+      message: `Sent DM to ${msg.name || "contact"} and updated Google Sheet automatically!`,
+      profileUrl: msg.profileUrl,
+      name: msg.name || ""
+    });
+    // Refresh idle badge count softly
+    checkAcceptedConnectionsNow({ trigger: "manual_silent" }).catch(() => {});
+  }
+  return res;
+}
+
+async function runGeminiSkillSelfCheck() {
+  const stored = await chrome.storage.local.get([DM_SETTINGS_KEY]);
+  const dmSettings = { ...DEFAULT_DM_SETTINGS, ...(stored[DM_SETTINGS_KEY] || {}) };
+  const notebookName = (dmSettings.notebookName || DEFAULT_DM_SETTINGS.notebookName).trim();
+  const notebookUrl = resolveGeminiTargetUrl(stored[DM_SETTINGS_KEY] || {});
+  const modelName = (dmSettings.modelName || DEFAULT_DM_SETTINGS.modelName).trim();
+  const thinkingLevel = (dmSettings.thinkingLevel || DEFAULT_DM_SETTINGS.thinkingLevel).trim();
+  const gemName = (dmSettings.gemName || DEFAULT_DM_SETTINGS.gemName).trim();
+
+  await setDmState({
+    status: "running",
+    step: "Gemini Skill Self-Check",
+    message: `Verifying "${notebookName}" → ${modelName} ${thinkingLevel} → @${gemName} chip (no prompt sent)…`
+  });
+
+  const tab = await createPipelineTab(notebookUrl, { useWorkerWindow: Boolean(dmSettings.useWorkerWindow) });
+  await waitForTabComplete(tab.id, 25000);
+  await delay(2200);
+  await ensureDmScript(tab.id, "GEMINI_PING", "gemini_content.js");
+
+  let checkRes = null;
+  try {
+    checkRes = await chrome.tabs.sendMessage(tab.id, {
+      type: "GEMINI_SELF_CHECK",
+      notebookName,
+      notebookUrl,
+      modelName,
+      thinkingLevel,
+      gemName
+    });
+  } catch (err) {
+    checkRes = { ok: false, error: err.message };
+  }
+
+  if (checkRes && checkRes.ok) {
+    await setDmState({
+      status: "ready_to_send",
+      step: "Gemini Self-Check Passed ✓",
+      message: checkRes.message || `Verified ${notebookName} (${modelName} ${thinkingLevel}) & @${gemName}!`
+    });
+  } else {
+    await setDmState({
+      status: checkRes && checkRes.blocked ? "blocked" : "error",
+      step: "Gemini Self-Check Failed",
+      message: (checkRes && checkRes.error) || "Could not verify Gemini setup."
+    });
+  }
+  return checkRes;
 }
 
 // ---------- Live Accepted-Connection Watcher & Auto-Prepare ----------
@@ -1681,38 +1966,78 @@ async function showDesktopNotification({ kind, title, message, buttons = [], ite
   return createdId;
 }
 
-async function enqueueAutoPrepare(items, mode) {
+async function loadAutoQueue() {
+  const data = await chrome.storage.local.get([AUTO_QUEUE_KEY]);
+  return Array.isArray(data[AUTO_QUEUE_KEY]) ? data[AUTO_QUEUE_KEY] : [];
+}
+
+async function saveAutoQueue(queue) {
+  await chrome.storage.local.set({ [AUTO_QUEUE_KEY]: queue.slice(0, 50) });
+}
+
+async function enqueueAutoPrepare(items, mode, { isBatch = false } = {}) {
+  const queue = await loadAutoQueue();
+  const existingKeys = new Set(queue.map((q) => q.key));
   let added = 0;
   for (const item of items) {
     const key = normalizeWatcherKey(item.profileUrl);
-    if (!key || autoQueuedKeys.has(key)) continue;
-    autoQueuedKeys.add(key);
-    autoPrepareQueue.push({ item, mode, key });
+    if (!key || existingKeys.has(key)) continue;
+    existingKeys.add(key);
+    queue.push({ item, mode, key, isBatch, enqueuedAt: Date.now() });
     added++;
   }
   if (added > 0) {
+    await saveAutoQueue(queue);
     drainAutoPrepareQueue();
   }
+  return { ok: true, added, queueLength: queue.length };
+}
+
+async function enqueueBatchPrepare(items, draftOnly) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { ok: false, error: "No contacts selected for batch prepare." };
+  }
+  const mode = draftOnly ? "auto_draft" : "auto_prefill";
+  return enqueueAutoPrepare(items, mode, { isBatch: true });
 }
 
 async function drainAutoPrepareQueue() {
   if (autoQueueRunning) return;
   autoQueueRunning = true;
+  let batchDone = 0;
+  let batchTotal = 0;
+  let hadBatch = false;
   try {
-    while (autoPrepareQueue.length > 0) {
+    while (true) {
+      const queue = await loadAutoQueue();
+      if (queue.length === 0) break;
+
       if (pipelineBusy) {
         await delay(5000);
         continue;
       }
-      const next = autoPrepareQueue.shift();
-      if (!next) continue;
-      const { item, mode, key } = next;
+
+      const next = queue[0];
+      if (!next) break;
+      const { item, mode, isBatch } = next;
+      if (isBatch) {
+        hadBatch = true;
+        if (batchTotal === 0) batchTotal = queue.filter((q) => q.isBatch).length;
+      }
+
+      const storedSettings = await chrome.storage.local.get([DM_SETTINGS_KEY]);
+      const dmSettings = { ...DEFAULT_DM_SETTINGS, ...(storedSettings[DM_SETTINGS_KEY] || {}) };
+      const useWorkerWindow = dmSettings.useWorkerWindow !== false;
       const draftOnly = mode === "auto_draft";
       const label = [item.name || "Contact", item.company || ""].filter(Boolean).join(" — ");
 
       await showDesktopNotification({
         kind: "auto_start",
-        title: draftOnly ? `Auto-Drafting: ${label}` : `Auto-Preparing DM: ${label}`,
+        title: isBatch
+          ? `Batch (${batchDone + 1}/${Math.max(batchTotal, batchDone + 1)}): ${label}`
+          : draftOnly
+            ? `Auto-Drafting: ${label}`
+            : `Auto-Preparing DM: ${label}`,
         message: draftOnly
           ? "Downloading Profile PDF & drafting via Gemini (will stop before LinkedIn DM)…"
           : "Saving PDF → Gemini → pre-filling LinkedIn DM + resume for 1-click Send…",
@@ -1723,17 +2048,26 @@ async function drainAutoPrepareQueue() {
         profileUrl: item.profileUrl,
         name: item.name || "",
         company: item.company || "",
-        draftOnly
+        draftOnly,
+        useWorkerWindow
       });
 
-      autoQueuedKeys.delete(key);
+      // Re-read & pop the finished item from persistent storage (safe across MV3 SW restarts!)
+      const currentQueue = await loadAutoQueue();
+      const idx = currentQueue.findIndex((q) => q.key === next.key);
+      if (idx !== -1) {
+        currentQueue.splice(idx, 1);
+      }
+      await saveAutoQueue(currentQueue);
 
       if (res && res.ok) {
+        batchDone++;
+        const delSuffix = res.deleteNote ? ` ${res.deleteNote}` : "";
         if (draftOnly) {
           await showDesktopNotification({
             kind: "auto_draft_ready",
             title: `Draft Ready: ${label}`,
-            message: "Saved to Google Sheet! Click to pre-fill LinkedIn DM + attach your resume.",
+            message: `Saved to Google Sheet! Click to pre-fill LinkedIn DM + resume.${delSuffix}`,
             buttons: [{ title: "Pre-fill DM + Resume" }, { title: "Open Queue" }],
             item: { ...item, draftMessage: res.draftMessage || "", profilePdf: res.profilePdf || "" }
           });
@@ -1741,7 +2075,7 @@ async function drainAutoPrepareQueue() {
           await showDesktopNotification({
             kind: "ready_to_send",
             title: `Ready to Send: ${label}`,
-            message: "Draft + resume are pre-filled in LinkedIn. Review and click Send once!",
+            message: `Draft + resume pre-filled in LinkedIn. Review and click Send once!${delSuffix}`,
             buttons: [{ title: "Open LinkedIn Tab" }, { title: "Open Queue" }],
             item: { ...item, draftMessage: res.draftMessage || "", profilePdf: res.profilePdf || "" },
             tabId: res.prefillTabId || null
@@ -1750,24 +2084,31 @@ async function drainAutoPrepareQueue() {
       } else {
         await showDesktopNotification({
           kind: "auto_error",
-          title: `Auto-Prepare Paused: ${label}`,
+          title: res && res.needsReview ? `Review Draft: ${label}` : `Auto-Prepare Paused: ${label}`,
           message: String((res && res.error) || "Check Queue for details.").slice(0, 180),
           buttons: [{ title: "Open Queue" }],
           item
         });
         if (res && res.blocked) {
-          // Stop draining remaining contacts if LinkedIn/Gemini needs manual sign-in/verification
-          while (autoPrepareQueue.length > 0) {
-            const dropped = autoPrepareQueue.shift();
-            if (dropped) autoQueuedKeys.delete(dropped.key);
-          }
+          // Stop and clear remaining queued contacts if LinkedIn/Gemini needs manual sign-in/verification
+          await saveAutoQueue([]);
           break;
         }
       }
 
-      if (autoPrepareQueue.length > 0) {
-        await delay(2500);
+      if (currentQueue.length > 0) {
+        const cooldownMs = isBatch ? 8000 + Math.floor(Math.random() * 7000) : 2500;
+        await delay(cooldownMs);
       }
+    }
+
+    if (hadBatch && batchDone > 0) {
+      await showDesktopNotification({
+        kind: "summary",
+        title: `Batch complete: ${batchDone} contact(s) prepared!`,
+        message: "Review your pre-filled tabs and click Send once on each.",
+        buttons: [{ title: "Open Queue" }]
+      });
     }
   } finally {
     autoQueueRunning = false;
@@ -1885,7 +2226,7 @@ async function checkAcceptedConnectionsNow({ trigger = "alarm" } = {}) {
     });
     await refreshIdleBadgeFromWatcher();
 
-    if (newItems.length > 0 && dmSettings.watcherEnabled) {
+    if (newItems.length > 0 && dmSettings.watcherEnabled && trigger !== "manual_silent") {
       if (mode === "notify") {
         if (newItems.length <= 3) {
           for (const item of newItems) {
@@ -1938,9 +2279,19 @@ async function syncWatcherAlarm({ runSoon = false } = {}) {
 if (chrome.alarms && chrome.alarms.onAlarm) {
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm && alarm.name === WATCHER_ALARM_NAME) {
-      checkAcceptedConnectionsNow({ trigger: "alarm" }).catch(() => {});
+      checkAcceptedConnectionsNow({ trigger: "alarm" })
+        .then(() => resumePendingAutoQueue())
+        .catch(() => {});
     }
   });
+}
+
+async function resumePendingAutoQueue() {
+  if (autoQueueRunning || pipelineBusy) return;
+  const q = await loadAutoQueue();
+  if (q.length > 0) {
+    drainAutoPrepareQueue().catch(() => {});
+  }
 }
 
 if (chrome.notifications) {
@@ -2018,11 +2369,13 @@ if (chrome.notifications) {
 
 chrome.runtime.onInstalled.addListener(() => {
   syncWatcherAlarm({ runSoon: true }).catch(() => {});
+  resumePendingAutoQueue().catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
   syncWatcherAlarm({ runSoon: true }).catch(() => {});
   refreshIdleBadgeFromWatcher().catch(() => {});
+  resumePendingAutoQueue().catch(() => {});
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
@@ -2042,5 +2395,6 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 
-// Ensure alarm exists whenever service worker wakes up
+// Ensure alarm exists and resume any leftover persistent auto-prepare queue when SW wakes up
 syncWatcherAlarm({ runSoon: false }).catch(() => {});
+resumePendingAutoQueue().catch(() => {});
