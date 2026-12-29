@@ -1,5 +1,6 @@
 importScripts("shared/defaults.js");
 
+const SETTINGS_KEY = "lrc_settings";
 const LOG_KEY = "lrc_logs";
 const RUN_STATE_KEY = "lrc_run_state";
 const PENDING_FLOW_KEY = "lrc_pending_flow";
@@ -7,6 +8,12 @@ const SLUG_CACHE_KEY = "lrc_company_slug_cache";
 const DM_STATE_KEY = "lrc_dm_state";
 const DM_SETTINGS_KEY = "lrc_dm_settings";
 const RESUME_KEY = "lrc_resume_pdf";
+const WATCHER_STATE_KEY = "lrc_watcher_state";
+const WATCHER_SEEN_KEY = "lrc_watcher_seen";
+const NOTIF_MAP_KEY = "lrc_notif_map";
+const WATCHER_ALARM_NAME = "lrc_acceptance_watcher";
+const MAX_SEEN_URLS = 800;
+const MAX_NOTIF_MAP = 60;
 
 const DEFAULT_DM_SETTINGS = {
   delayHours: 3,
@@ -16,8 +23,17 @@ const DEFAULT_DM_SETTINGS = {
   thinkingLevel: "High",
   gemUrl: "",
   gemName: "linkedin-outreach-drafter",
-  geminiPrompt: ""
+  geminiPrompt: "",
+  watcherEnabled: true,
+  watcherIntervalMin: 5,
+  autoPrepareMode: "notify" // "notify" | "auto_draft" | "auto_prefill"
 };
+
+let watcherCheckInFlight = false;
+let pipelineBusy = false;
+let autoQueueRunning = false;
+const autoPrepareQueue = [];
+const autoQueuedKeys = new Set();
 
 let pendingPdfRename = null;
 
@@ -623,7 +639,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       chrome.action.setBadgeText({ text: "✓" });
       chrome.action.setBadgeBackgroundColor({ color: "#16a34a" });
     } else {
-      chrome.action.setBadgeText({ text: "" });
+      refreshIdleBadgeFromWatcher();
     }
   }
 
@@ -676,14 +692,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === "PREFILL_ONLY") {
-    prefillOnlyOnLinkedIn(msg)
+    prefillOnlyExclusive(msg)
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
 
   if (msg.type === "RUN_REFERRAL_PIPELINE") {
-    runReferralPipeline(msg)
+    runPipelineExclusive(msg)
       .then(sendResponse)
       .catch(async (err) => {
         await setDmState({
@@ -695,6 +711,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         });
         sendResponse({ ok: false, error: err.message || String(err) });
       });
+    return true;
+  }
+
+  if (msg.type === "WATCHER_CHECK_NOW") {
+    checkAcceptedConnectionsNow({ trigger: "manual" })
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+
+  if (msg.type === "TEST_NOTIFICATION") {
+    showDesktopNotification({
+      kind: "test",
+      title: "LinkedIn Referral Connector",
+      message: "Desktop alerts are working! New accepted connections will pop up here with a Prepare DM button."
+    })
+      .then((id) => sendResponse({ ok: Boolean(id), notificationId: id }))
+      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
     return true;
   }
 });
@@ -1166,9 +1200,26 @@ function resolveGeminiTargetUrl(dmSettings) {
   return "https://gemini.google.com/app";
 }
 
+async function prefillOnlyExclusive(msg) {
+  if (pipelineBusy) {
+    return {
+      ok: false,
+      busy: true,
+      error: "Another pipeline or pre-fill is currently running. Please wait for it to finish."
+    };
+  }
+  pipelineBusy = true;
+  try {
+    return await prefillOnlyOnLinkedIn(msg);
+  } finally {
+    pipelineBusy = false;
+  }
+}
+
 async function prefillOnlyOnLinkedIn(msg) {
-  const stored = await chrome.storage.local.get([RESUME_KEY]);
+  const stored = await chrome.storage.local.get([SETTINGS_KEY, RESUME_KEY]);
   const resume = stored[RESUME_KEY] || null;
+  const appsScriptUrl = msg.appsScriptUrl || (stored[SETTINGS_KEY] && stored[SETTINGS_KEY].appsScriptUrl) || "";
   const profileUrl = msg.profileUrl;
   if (!profileUrl) return { ok: false, error: "Missing profile URL." };
 
@@ -1189,7 +1240,7 @@ async function prefillOnlyOnLinkedIn(msg) {
     name: msg.name || "",
     message: msg.message || "",
     resume,
-    appsScriptUrl: msg.appsScriptUrl,
+    appsScriptUrl,
     pdfFilename: msg.profilePdf || ""
   });
 
@@ -1202,15 +1253,34 @@ async function prefillOnlyOnLinkedIn(msg) {
       name: msg.name || ""
     });
   }
-  return res;
+  return res ? { ...res, tabId: tab.id } : { ok: false, tabId: tab.id };
+}
+
+async function runPipelineExclusive(msg) {
+  if (pipelineBusy) {
+    return {
+      ok: false,
+      busy: true,
+      error: "Another PDF → Gemini pipeline is currently running. Please wait for it to finish."
+    };
+  }
+  pipelineBusy = true;
+  try {
+    return await runReferralPipeline(msg);
+  } finally {
+    pipelineBusy = false;
+  }
 }
 
 async function runReferralPipeline(msg) {
-  const { profileUrl, name, appsScriptUrl } = msg;
+  const { profileUrl, name } = msg;
+  const draftOnly = Boolean(msg.draftOnly);
   const company = String(msg.company || "").trim();
   if (!profileUrl) return { ok: false, error: "Missing LinkedIn profile URL." };
 
-  const stored = await chrome.storage.local.get([DM_SETTINGS_KEY, RESUME_KEY]);
+  const stored = await chrome.storage.local.get([SETTINGS_KEY, DM_SETTINGS_KEY, RESUME_KEY]);
+  const extSettings = stored[SETTINGS_KEY] || {};
+  const appsScriptUrl = msg.appsScriptUrl || extSettings.appsScriptUrl || "";
   const dmSettings = { ...DEFAULT_DM_SETTINGS, ...(stored[DM_SETTINGS_KEY] || {}) };
   const resume = stored[RESUME_KEY] || null;
   const notebookName = (dmSettings.notebookName || DEFAULT_DM_SETTINGS.notebookName).trim();
@@ -1444,6 +1514,31 @@ async function runReferralPipeline(msg) {
     });
   }
 
+  // Optional Auto-Prepare Draft mode: stop before LinkedIn DM compose so user clicks when ready
+  if (draftOnly) {
+    try {
+      if (profileTab && profileTab.id) await chrome.tabs.remove(profileTab.id);
+    } catch {}
+    await setDmState({
+      status: "draft_ready",
+      step: "Draft ready (review & pre-fill)",
+      message: `Saved PDF & generated draft for ${name || "contact"} in Sheet. Click Pre-fill Draft + Resume when ready.`,
+      profileUrl,
+      name: name || "",
+      profilePdf: savedPdfFilename,
+      draftMessage
+    });
+    return {
+      ok: true,
+      draftOnly: true,
+      draftMessage,
+      profilePdf: savedPdfFilename,
+      savedLocation: savedLocationNote,
+      gemNote: gemRes.gemNote || "",
+      renameNote: gemRes.renameNote || ""
+    };
+  }
+
   // Step 4: Return to LinkedIn profile, open Message box (overlay or /messaging/*), pre-fill draft + attach Resume PDF
   await setDmState({
     status: "running",
@@ -1491,7 +1586,461 @@ async function runReferralPipeline(msg) {
     profilePdf: savedPdfFilename,
     savedLocation: savedLocationNote,
     prefill: prefillRes,
+    prefillTabId: profileTab && profileTab.id ? profileTab.id : null,
     gemNote: gemRes.gemNote || "",
     renameNote: gemRes.renameNote || ""
   };
 }
+
+// ---------- Live Accepted-Connection Watcher & Auto-Prepare ----------
+
+function normalizeWatcherKey(url) {
+  const raw = String(url || "").trim();
+  const slugMatch = raw.match(/linkedin\.com\/(?:comm\/)?in\/([a-zA-Z0-9_%-]+)/i);
+  if (slugMatch) {
+    try {
+      return `in:${decodeURIComponent(slugMatch[1]).toLowerCase().replace(/\/+$/, "")}`;
+    } catch {
+      return `in:${slugMatch[1].toLowerCase().replace(/\/+$/, "")}`;
+    }
+  }
+  return raw.toLowerCase().split(/[?#]/)[0].replace(/\/+$/, "");
+}
+
+function openOrFocusDashboard() {
+  const dashUrl = chrome.runtime.getURL("dashboard.html");
+  chrome.tabs.query({ url: dashUrl }, (tabs) => {
+    if (tabs && tabs.length > 0 && tabs[0].id) {
+      chrome.tabs.update(tabs[0].id, { active: true });
+      if (tabs[0].windowId) {
+        chrome.windows.update(tabs[0].windowId, { focused: true }).catch(() => {});
+      }
+    } else {
+      chrome.tabs.create({ url: dashUrl, active: true });
+    }
+  });
+}
+
+async function refreshIdleBadgeFromWatcher() {
+  const data = await chrome.storage.local.get([RUN_STATE_KEY, DM_SETTINGS_KEY, WATCHER_STATE_KEY]);
+  const runStatus = (data[RUN_STATE_KEY] && data[RUN_STATE_KEY].status) || "idle";
+  if (runStatus === "running" || runStatus === "blocked" || runStatus === "paused") {
+    return;
+  }
+  const dmSettings = { ...DEFAULT_DM_SETTINGS, ...(data[DM_SETTINGS_KEY] || {}) };
+  const watcherState = data[WATCHER_STATE_KEY] || {};
+  const dueCount = Number(watcherState.dueCount || 0);
+  if (dmSettings.watcherEnabled && dueCount > 0) {
+    chrome.action.setBadgeText({ text: dueCount > 99 ? "99+" : String(dueCount) });
+    chrome.action.setBadgeBackgroundColor({ color: "#16a34a" });
+  } else {
+    chrome.action.setBadgeText({ text: "" });
+  }
+}
+
+async function saveNotificationMeta(notifId, meta) {
+  const data = await chrome.storage.local.get([NOTIF_MAP_KEY]);
+  const map = data[NOTIF_MAP_KEY] && typeof data[NOTIF_MAP_KEY] === "object" ? data[NOTIF_MAP_KEY] : {};
+  map[notifId] = { ...meta, createdAt: Date.now() };
+  const keys = Object.keys(map);
+  if (keys.length > MAX_NOTIF_MAP) {
+    keys
+      .sort((a, b) => (map[a].createdAt || 0) - (map[b].createdAt || 0))
+      .slice(0, keys.length - MAX_NOTIF_MAP)
+      .forEach((k) => delete map[k]);
+  }
+  await chrome.storage.local.set({ [NOTIF_MAP_KEY]: map });
+}
+
+async function showDesktopNotification({ kind, title, message, buttons = [], item = null, tabId = null }) {
+  if (!chrome.notifications || !chrome.notifications.create) return null;
+  const notifId = `lrc_${kind || "info"}_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+  const opts = {
+    type: "basic",
+    iconUrl: chrome.runtime.getURL("icons/icon128.png"),
+    title: String(title || "LinkedIn Referral Connector"),
+    message: String(message || ""),
+    priority: 2
+  };
+  if (Array.isArray(buttons) && buttons.length > 0) {
+    opts.buttons = buttons.slice(0, 2).map((b) => ({ title: String(b.title || b) }));
+  }
+  const createdId = await new Promise((resolve) => {
+    try {
+      chrome.notifications.create(notifId, opts, (id) => {
+        if (chrome.runtime.lastError) resolve(null);
+        else resolve(id || notifId);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+  if (createdId) {
+    await saveNotificationMeta(createdId, { kind, item, tabId });
+  }
+  return createdId;
+}
+
+async function enqueueAutoPrepare(items, mode) {
+  let added = 0;
+  for (const item of items) {
+    const key = normalizeWatcherKey(item.profileUrl);
+    if (!key || autoQueuedKeys.has(key)) continue;
+    autoQueuedKeys.add(key);
+    autoPrepareQueue.push({ item, mode, key });
+    added++;
+  }
+  if (added > 0) {
+    drainAutoPrepareQueue();
+  }
+}
+
+async function drainAutoPrepareQueue() {
+  if (autoQueueRunning) return;
+  autoQueueRunning = true;
+  try {
+    while (autoPrepareQueue.length > 0) {
+      if (pipelineBusy) {
+        await delay(5000);
+        continue;
+      }
+      const next = autoPrepareQueue.shift();
+      if (!next) continue;
+      const { item, mode, key } = next;
+      const draftOnly = mode === "auto_draft";
+      const label = [item.name || "Contact", item.company || ""].filter(Boolean).join(" — ");
+
+      await showDesktopNotification({
+        kind: "auto_start",
+        title: draftOnly ? `Auto-Drafting: ${label}` : `Auto-Preparing DM: ${label}`,
+        message: draftOnly
+          ? "Downloading Profile PDF & drafting via Gemini (will stop before LinkedIn DM)…"
+          : "Saving PDF → Gemini → pre-filling LinkedIn DM + resume for 1-click Send…",
+        item
+      });
+
+      const res = await runPipelineExclusive({
+        profileUrl: item.profileUrl,
+        name: item.name || "",
+        company: item.company || "",
+        draftOnly
+      });
+
+      autoQueuedKeys.delete(key);
+
+      if (res && res.ok) {
+        if (draftOnly) {
+          await showDesktopNotification({
+            kind: "auto_draft_ready",
+            title: `Draft Ready: ${label}`,
+            message: "Saved to Google Sheet! Click to pre-fill LinkedIn DM + attach your resume.",
+            buttons: [{ title: "Pre-fill DM + Resume" }, { title: "Open Queue" }],
+            item: { ...item, draftMessage: res.draftMessage || "", profilePdf: res.profilePdf || "" }
+          });
+        } else {
+          await showDesktopNotification({
+            kind: "ready_to_send",
+            title: `Ready to Send: ${label}`,
+            message: "Draft + resume are pre-filled in LinkedIn. Review and click Send once!",
+            buttons: [{ title: "Open LinkedIn Tab" }, { title: "Open Queue" }],
+            item: { ...item, draftMessage: res.draftMessage || "", profilePdf: res.profilePdf || "" },
+            tabId: res.prefillTabId || null
+          });
+        }
+      } else {
+        await showDesktopNotification({
+          kind: "auto_error",
+          title: `Auto-Prepare Paused: ${label}`,
+          message: String((res && res.error) || "Check Queue for details.").slice(0, 180),
+          buttons: [{ title: "Open Queue" }],
+          item
+        });
+        if (res && res.blocked) {
+          // Stop draining remaining contacts if LinkedIn/Gemini needs manual sign-in/verification
+          while (autoPrepareQueue.length > 0) {
+            const dropped = autoPrepareQueue.shift();
+            if (dropped) autoQueuedKeys.delete(dropped.key);
+          }
+          break;
+        }
+      }
+
+      if (autoPrepareQueue.length > 0) {
+        await delay(2500);
+      }
+    }
+  } finally {
+    autoQueueRunning = false;
+  }
+}
+
+async function checkAcceptedConnectionsNow({ trigger = "alarm" } = {}) {
+  if (watcherCheckInFlight) {
+    return { ok: false, skipped: true, error: "Check already in progress." };
+  }
+  watcherCheckInFlight = true;
+  try {
+    const stored = await chrome.storage.local.get([
+      SETTINGS_KEY,
+      DM_SETTINGS_KEY,
+      WATCHER_STATE_KEY,
+      WATCHER_SEEN_KEY
+    ]);
+    const extSettings = stored[SETTINGS_KEY] || {};
+    const dmSettings = { ...DEFAULT_DM_SETTINGS, ...(stored[DM_SETTINGS_KEY] || {}) };
+    const prevState = stored[WATCHER_STATE_KEY] || {};
+    const prevSeen = Array.isArray(stored[WATCHER_SEEN_KEY]) ? stored[WATCHER_SEEN_KEY] : [];
+
+    if (!dmSettings.watcherEnabled && trigger === "alarm") {
+      await refreshIdleBadgeFromWatcher();
+      return { ok: true, skipped: true, reason: "watcher_disabled" };
+    }
+
+    if (!extSettings.appsScriptUrl) {
+      const nextState = {
+        ...prevState,
+        lastCheckedAt: new Date().toISOString(),
+        lastOk: false,
+        lastError: "Apps Script URL not configured."
+      };
+      await chrome.storage.local.set({ [WATCHER_STATE_KEY]: nextState });
+      return { ok: false, error: nextState.lastError };
+    }
+
+    const delayHours = Math.max(0, Number(dmSettings.delayHours ?? 3));
+    const res = await postToAppsScript(extSettings.appsScriptUrl, {
+      action: "listDue",
+      delayHours
+    });
+
+    if (!res || !res.ok) {
+      const nextState = {
+        ...prevState,
+        lastCheckedAt: new Date().toISOString(),
+        lastOk: false,
+        lastError: (res && res.error) || "Could not fetch queue from Apps Script."
+      };
+      await chrome.storage.local.set({ [WATCHER_STATE_KEY]: nextState });
+      return { ok: false, error: nextState.lastError };
+    }
+
+    const due = res.data && Array.isArray(res.data.due) ? res.data.due : [];
+    const seenSet = new Set(prevSeen);
+    const mode = ["notify", "auto_draft", "auto_prefill"].includes(dmSettings.autoPrepareMode)
+      ? dmSettings.autoPrepareMode
+      : "notify";
+
+    // First-run baseline seed: remember existing due contacts so we never spam 17 alerts/tabs at once
+    if (!prevState.seeded) {
+      for (const item of due) {
+        const key = normalizeWatcherKey(item.profileUrl);
+        if (key) seenSet.add(key);
+      }
+      const trimmedSeen = Array.from(seenSet).slice(-MAX_SEEN_URLS);
+      const seededState = {
+        seeded: true,
+        lastCheckedAt: new Date().toISOString(),
+        lastOk: true,
+        lastError: "",
+        dueCount: due.length,
+        lastNewCount: 0,
+        baselineCount: due.length,
+        mode
+      };
+      await chrome.storage.local.set({
+        [WATCHER_SEEN_KEY]: trimmedSeen,
+        [WATCHER_STATE_KEY]: seededState
+      });
+      await refreshIdleBadgeFromWatcher();
+      return { ok: true, seeded: true, dueCount: due.length, newCount: 0 };
+    }
+
+    const newItems = [];
+    for (const item of due) {
+      const key = normalizeWatcherKey(item.profileUrl);
+      if (!key) continue;
+      if (!seenSet.has(key)) {
+        seenSet.add(key);
+        const dmLower = String(item.dmStatus || "").trim().toLowerCase();
+        if (!dmLower) {
+          newItems.push(item);
+        }
+      }
+    }
+
+    const trimmedSeen = Array.from(seenSet).slice(-MAX_SEEN_URLS);
+    const nextState = {
+      ...prevState,
+      seeded: true,
+      lastCheckedAt: new Date().toISOString(),
+      lastOk: true,
+      lastError: "",
+      dueCount: due.length,
+      lastNewCount: newItems.length,
+      mode
+    };
+    await chrome.storage.local.set({
+      [WATCHER_SEEN_KEY]: trimmedSeen,
+      [WATCHER_STATE_KEY]: nextState
+    });
+    await refreshIdleBadgeFromWatcher();
+
+    if (newItems.length > 0 && dmSettings.watcherEnabled) {
+      if (mode === "notify") {
+        if (newItems.length <= 3) {
+          for (const item of newItems) {
+            const label = [item.name || "Connection", item.company || ""].filter(Boolean).join(" — ");
+            const roleLine = [item.current, item.location].filter(Boolean).join(" • ");
+            await showDesktopNotification({
+              kind: "new_accepted",
+              title: `Accepted: ${label}`,
+              message: `${roleLine ? roleLine + "\n" : ""}Click to save PDF → Gemini → pre-fill DM + resume.`,
+              buttons: [{ title: "Prepare DM + Resume" }, { title: "Open Queue" }],
+              item
+            });
+          }
+        } else {
+          const preview = newItems.slice(0, 3).map((i) => i.name || "Contact").join(", ");
+          await showDesktopNotification({
+            kind: "summary",
+            title: `${newItems.length} new connections accepted!`,
+            message: `${preview} and ${newItems.length - 3} more are ready in Queue.`,
+            buttons: [{ title: "Open Queue" }]
+          });
+        }
+      } else {
+        await enqueueAutoPrepare(newItems, mode);
+      }
+    }
+
+    return { ok: true, seeded: false, dueCount: due.length, newCount: newItems.length };
+  } finally {
+    watcherCheckInFlight = false;
+  }
+}
+
+async function syncWatcherAlarm({ runSoon = false } = {}) {
+  if (!chrome.alarms) return;
+  const stored = await chrome.storage.local.get([DM_SETTINGS_KEY]);
+  const dmSettings = { ...DEFAULT_DM_SETTINGS, ...(stored[DM_SETTINGS_KEY] || {}) };
+  if (!dmSettings.watcherEnabled) {
+    await chrome.alarms.clear(WATCHER_ALARM_NAME);
+    await refreshIdleBadgeFromWatcher();
+    return;
+  }
+  const periodInMinutes = Math.max(1, Math.min(60, Number(dmSettings.watcherIntervalMin || 5)));
+  chrome.alarms.create(WATCHER_ALARM_NAME, {
+    delayInMinutes: runSoon ? 0.25 : periodInMinutes,
+    periodInMinutes
+  });
+}
+
+if (chrome.alarms && chrome.alarms.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === WATCHER_ALARM_NAME) {
+      checkAcceptedConnectionsNow({ trigger: "alarm" }).catch(() => {});
+    }
+  });
+}
+
+if (chrome.notifications) {
+  const handleNotifAction = async (notifId, buttonIndex) => {
+    const data = await chrome.storage.local.get([NOTIF_MAP_KEY]);
+    const map = data[NOTIF_MAP_KEY] || {};
+    const meta = map[notifId];
+    chrome.notifications.clear(notifId);
+    if (!meta) {
+      openOrFocusDashboard();
+      return;
+    }
+
+    if (meta.kind === "new_accepted" && meta.item) {
+      if (buttonIndex === 1) {
+        openOrFocusDashboard();
+      } else {
+        runPipelineExclusive({
+          profileUrl: meta.item.profileUrl,
+          name: meta.item.name || "",
+          company: meta.item.company || ""
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    if (meta.kind === "auto_draft_ready" && meta.item) {
+      if (buttonIndex === 1) {
+        openOrFocusDashboard();
+      } else if (meta.item.draftMessage) {
+        prefillOnlyExclusive({
+          profileUrl: meta.item.profileUrl,
+          name: meta.item.name || "",
+          company: meta.item.company || "",
+          profilePdf: meta.item.profilePdf || "",
+          message: meta.item.draftMessage
+        }).catch(() => {});
+      } else {
+        openOrFocusDashboard();
+      }
+      return;
+    }
+
+    if (meta.kind === "ready_to_send") {
+      if (buttonIndex === 1) {
+        openOrFocusDashboard();
+      } else if (meta.tabId) {
+        try {
+          const tab = await chrome.tabs.update(meta.tabId, { active: true });
+          if (tab && tab.windowId) {
+            await chrome.windows.update(tab.windowId, { focused: true });
+          }
+          return;
+        } catch {
+          openOrFocusDashboard();
+        }
+      } else {
+        openOrFocusDashboard();
+      }
+      return;
+    }
+
+    if (meta.kind === "summary" || meta.kind === "auto_error") {
+      openOrFocusDashboard();
+    }
+  };
+
+  chrome.notifications.onClicked.addListener((notifId) => {
+    handleNotifAction(notifId, 0).catch(() => {});
+  });
+  chrome.notifications.onButtonClicked.addListener((notifId, buttonIndex) => {
+    handleNotifAction(notifId, buttonIndex).catch(() => {});
+  });
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  syncWatcherAlarm({ runSoon: true }).catch(() => {});
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  syncWatcherAlarm({ runSoon: true }).catch(() => {});
+  refreshIdleBadgeFromWatcher().catch(() => {});
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes[DM_SETTINGS_KEY]) {
+    const oldVal = changes[DM_SETTINGS_KEY].oldValue || {};
+    const newVal = changes[DM_SETTINGS_KEY].newValue || {};
+    if (
+      oldVal.watcherEnabled !== newVal.watcherEnabled ||
+      oldVal.watcherIntervalMin !== newVal.watcherIntervalMin
+    ) {
+      syncWatcherAlarm({ runSoon: Boolean(newVal.watcherEnabled && !oldVal.watcherEnabled) }).catch(() => {});
+    }
+  }
+  if (changes[WATCHER_STATE_KEY] || changes[DM_SETTINGS_KEY]) {
+    refreshIdleBadgeFromWatcher().catch(() => {});
+  }
+});
+
+// Ensure alarm exists whenever service worker wakes up
+syncWatcherAlarm({ runSoon: false }).catch(() => {});

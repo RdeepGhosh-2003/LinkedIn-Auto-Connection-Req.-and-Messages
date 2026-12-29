@@ -33,7 +33,9 @@ Review & 1-click Send (never auto-sends DMs!)
 - Scrapes `Current`, `Company`, `Ex` (past roles from Experience), and clean `Location` — automatically stripping `<Name> and N other mutual connection(s)` text.
 - Sends requests without a note by default (or optional `{firstName}` template).
 - Configurable **Max per run** (default `15`, max `50`), **Max pages** (default `5`, max `20`), **Dry Run** mode, duplicate skipping, and random delays (`5–8s`).
-- **Safety-first:** Pauses immediately on any login prompt, verification check, or weekly invitation limit.
+- **Development / v1.7.0:** Live Accepted-Connection Auto-Watcher (`chrome.alarms` + `chrome.notifications`) — zero-email desktop alerts with **`Prepare DM + Resume`** button, live toolbar badge count, first-run baseline seeding (no alert bursts), and optional **Auto-Prepare Draft** / **Auto-Prepare & Pre-fill** sequential modes (still never auto-sends LinkedIn DMs).
+- **Gmail Acceptance Sync (Google Apps Script, cloud):** Recommended **Every 15 minutes** (or hourly/3h). Checks Primary, Social, Promotions, Updates, and All Mail (`from:invitations@linkedin.com`).
+- **Flexible delay:** Wait `3` hours or set **Delay Hours = `0`** for instant Queue readiness.
 
 ### 2. Google Sheet Logging & Accepted-Invitation Sync (`google-apps-script/Code.gs`)
 - Preserves existing Web App webhook (`doGet` / `doPost`: `ping`, `append`, `listDue`, `updateDm`) with duplicate prevention by LinkedIn profile URL.
@@ -61,6 +63,15 @@ Review & 1-click Send (never auto-sends DMs!)
 - Triggers the real **`@linkedin-outreach-drafter`** skill chip via `@`-mention and respects an empty prompt box (zero silent fallback prompt).
 - **Clean reply post-processing:** Strips `Detected Persona:` / `Highlighted Details:` headers, removes inline `.pdf` citation chips, replaces AI-tell em/en-dashes (`—`/`–`) with natural commas, and normalizes curly quotes while preserving paragraph breaks.
 - Works on both LinkedIn **`/in/*`** overlay bubbles and full-page **`/messaging/*`** compose views, verifying text insertion and a new attachment preview chip before leaving the DM ready for your **1-click Send**.
+
+### 5. Live Auto-Watcher & Auto-Prepare (`manifest.json` v1.7.0, `background.js`, `dashboard.*`)
+- Polls your Sheet every N minutes (default `5m`) via `chrome.alarms` while Chrome is open — **zero extra emails**.
+- Updates the extension toolbar badge with the live **Due Now** count (when no connection-request run is active).
+- Baselines existing due contacts on the first check so you never get spammed with old alerts or runaway tab bursts.
+- Three modes under **Queue ↗ → Setup → Auto-Watcher & Auto-Prepare**:
+  - **Notify me (clickable toast):** Native Windows/Chrome notification with **`Prepare DM + Resume`** and **`Open Queue`** buttons.
+  - **Auto-Prepare Draft:** Automatically runs PDF → Gemini → saves draft to Sheet one contact at a time, then notifies you to click **`Pre-fill DM + Resume`**.
+  - **Auto-Prepare & Pre-fill:** Runs PDF → Gemini → LinkedIn DM + Resume pre-fill sequentially, pauses immediately on any login/verification check, and notifies when ready for **1-click Send**.
 
 ---
 
@@ -97,7 +108,7 @@ Review & 1-click Send (never auto-sends DMs!)
 
 ```text
 linkedin-referral-connector/
-├── manifest.json                 # Manifest V3 config (v1.6.0)
+├── manifest.json                 # Manifest V3 config (v1.7.0)
 ├── background.js                 # Service worker: Apps Script sync, PDF capture & pipeline orchestration
 ├── content.js                    # LinkedIn People/Company card parser & safe Connect runner
 ├── linkedin_dm.js                # LinkedIn Save to PDF + DM pre-fill & Resume PDF attach
@@ -122,6 +133,7 @@ linkedin-referral-connector/
 - **2026-12-23** — Experience (`Ex`) column scraping & v1.5.0 schema; **v1.6.0 Referral Message Queue** (`dashboard.*`, `linkedin_dm.js`, `gemini_content.js`, `listDue`/`updateDm`); live DOM fixes for Gemini `Referrals !` notebook, company chats, inline `<gem-menu>` (`Neon` + `High`), `@linkedin-outreach-drafter` skill chip, empty prompt respect, unified `Profiles/` naming (`Name - Company.pdf`), `/ambry/` + MV3 PDF fetch, `/messaging/*` compose pre-fill + resume attach, and single smart Queue button.
 - **2026-12-24** — Clean Gemini outreach replies (strip `Detected Persona:` preamble, inline `.pdf` citations, replace em/en-dashes and curly quotes), 2-column Queue dashboard layout, and strip `<Name> and N other mutual connection(s)` from `Current` role across `content.js`, `defaults.js`, and `Code.gs`.
 - **2026-12-25** — Added `.gitignore` (protecting personal profile PDFs & CSV exports) and updated `README.md`.
+- **2026-12-29** — v1.7.0 Live Accepted-Connection Auto-Watcher (`chrome.alarms` + `chrome.notifications`, toolbar due-count badge, first-run baseline seeding, clickable **`Prepare DM + Resume`** toast, and opt-in **Auto-Prepare Draft** / **Auto-Prepare & Pre-fill** sequential modes); dynamic `delayHours` labels (supports `0h` instant mode) and **Check Now** / **Test Notification** controls in Setup.
 
 ---
 

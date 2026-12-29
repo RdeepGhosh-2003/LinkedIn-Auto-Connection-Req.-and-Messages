@@ -13,7 +13,7 @@
         <div class="logo">in+</div>
         <div>
           <h1>Referral Message Queue</h1>
-          <p class="subtitle">Connected → Wait 3h → Save Profile PDF → Gemini Skill → Pre-fill DM + Resume</p>
+          <p class="subtitle" id="topbarSubtitle">Connected → Wait 3h → Save Profile PDF → Gemini Skill → Pre-fill DM + Resume</p>
         </div>
       </div>
       <div class="topbar-actions">
@@ -66,7 +66,10 @@
 
       <section class="section">
         <div class="section-head">
-          <h2>Ready to Message (Due Now)</h2>
+          <div class="head-with-pill">
+            <h2>Ready to Message (Due Now)</h2>
+            <span id="watcherPill" class="pill wait">Watcher: checking…</span>
+          </div>
           <button id="btnRunNext" class="btn btn-primary btn-sm">Run Next Due</button>
         </div>
         <div id="listDue" class="card-list">
@@ -76,7 +79,7 @@
 
       <section class="section">
         <div class="section-head">
-          <h2>Waiting (3-Hour Countdown)</h2>
+          <h2 id="waitingHeading">Waiting (3-Hour Countdown)</h2>
         </div>
         <div id="listWaiting" class="card-list">
           <div class="empty">No contacts currently counting down.</div>
@@ -137,7 +140,7 @@
         <div class="card">
           <h3>3. Gemini Notebook, Model &amp; Delay Settings</h3>
           <label class="field-label" for="delayHours">Wait after connection accepted (hours)</label>
-          <input type="number" id="delayHours" min="0" max="72" step="0.5" />
+          <input type="number" id="delayHours" min="0" max="72" step="0.5" placeholder="3" />
 
           <label class="field-label mt" for="notebookName">Gemini Notebook Name</label>
           <input type="text" id="notebookName" placeholder="Referrals !" />
@@ -176,7 +179,48 @@
         </div>
 
         <div class="card">
-          <h3>4. Connected Google Sheet (from Extension Settings)</h3>
+          <h3>4. Auto-Watcher &amp; Auto-Prepare (Zero Email)</h3>
+          <label class="toggle-row" for="watcherEnabled">
+            <input type="checkbox" id="watcherEnabled" />
+            <span>Watch Google Sheet for newly accepted connections</span>
+          </label>
+
+          <div class="field-row mt">
+            <div>
+              <label class="field-label" for="watcherIntervalMin">Check every (minutes)</label>
+              <input type="number" id="watcherIntervalMin" min="1" max="60" step="1" placeholder="5" />
+            </div>
+            <div>
+              <label class="field-label" for="autoPrepareMode">When a new contact accepts</label>
+              <select id="autoPrepareMode">
+                <option value="notify">Notify me (clickable toast)</option>
+                <option value="auto_draft">Auto-Prepare Draft (PDF → Gemini)</option>
+                <option value="auto_prefill">Auto-Prepare &amp; Pre-fill DM + Resume</option>
+              </select>
+            </div>
+          </div>
+          <p class="hint">
+            Runs while Chrome is open and shows the live due count on the extension icon. Existing due contacts are baselined on the first check (no spam burst). <strong>Auto-Prepare</strong> opens tabs one contact at a time and never auto-clicks Send.
+          </p>
+          <div class="mode-legend">
+            <strong>How the 3 modes work:</strong>
+            <ul>
+              <li><strong>Notify me:</strong> Pops a Windows/Chrome toast with a <em>Prepare DM + Resume</em> button — never opens tabs unprompted.</li>
+              <li><strong>Auto-Prepare Draft:</strong> Automatically runs PDF → Gemini → saves draft to Sheet, then notifies you to click <em>Pre-fill DM + Resume</em>.</li>
+              <li><strong>Auto-Prepare &amp; Pre-fill:</strong> Runs the full flow up to the LinkedIn compose box + Resume PDF and notifies when ready for 1-click Send.</li>
+            </ul>
+          </div>
+          <div id="watcherStatusText" class="inline-note mt-sm">Watcher status: not checked yet.</div>
+          <div class="row-actions mt">
+            <button id="btnSaveWatcherSettings" class="btn btn-primary btn-sm">Save Watcher Settings</button>
+            <button id="btnCheckWatcherNow" class="btn btn-secondary btn-sm">Check Now</button>
+            <button id="btnTestNotification" class="btn btn-secondary btn-sm">Test Notification</button>
+            <span id="watcherSaveMsg" class="inline-note ok" hidden>Saved!</span>
+          </div>
+        </div>
+
+        <div class="card span-full">
+          <h3>5. Connected Google Sheet (from Extension Settings)</h3>
           <p class="desc">Configured in the popup's <strong>Sheet &amp; Rules</strong> tab:</p>
           <div class="kv"><strong>Sheet Link:</strong> <span id="cfgSheetUrl">—</span></div>
           <div class="kv mt-sm"><strong>Apps Script URL:</strong> <span id="cfgAppsScriptUrl">—</span></div>

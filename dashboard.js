@@ -2,6 +2,7 @@ const SETTINGS_KEY = "lrc_settings";
 const DM_SETTINGS_KEY = "lrc_dm_settings";
 const DM_STATE_KEY = "lrc_dm_state";
 const RESUME_KEY = "lrc_resume_pdf";
+const WATCHER_STATE_KEY = "lrc_watcher_state";
 
 const DEFAULT_DM_SETTINGS = {
   delayHours: 3,
@@ -11,7 +12,10 @@ const DEFAULT_DM_SETTINGS = {
   thinkingLevel: "High",
   gemUrl: "",
   gemName: "linkedin-outreach-drafter",
-  geminiPrompt: ""
+  geminiPrompt: "",
+  watcherEnabled: true,
+  watcherIntervalMin: 5,
+  autoPrepareMode: "notify"
 };
 
 const PROFILES_DB_NAME = "lrc_profiles_db";
@@ -227,8 +231,74 @@ $("btnClearProfilesDir").addEventListener("click", async () => {
   await refreshProfilesDirUi();
 });
 
+function syncDelayLabels(hours) {
+  const h = Number.isFinite(hours) ? Math.max(0, hours) : 3;
+  $("lblDelayHours").textContent = h;
+  const sub = $("topbarSubtitle");
+  if (sub) {
+    sub.textContent =
+      h === 0
+        ? "Connected → Instant (0h) → Save Profile PDF → Gemini Skill → Pre-fill DM + Resume"
+        : `Connected → Wait ${h}h → Save Profile PDF → Gemini Skill → Pre-fill DM + Resume`;
+  }
+  const wh = $("waitingHeading");
+  if (wh) {
+    wh.textContent = h === 0 ? "Waiting (0h Delay)" : `Waiting (${h}-Hour Countdown)`;
+  }
+}
+
+function renderWatcherStatus(state) {
+  const pill = $("watcherPill");
+  const text = $("watcherStatusText");
+  const enabled = Boolean(dmSettings.watcherEnabled);
+  const mins = Math.max(1, Math.min(60, Number(dmSettings.watcherIntervalMin || 5)));
+  const modeLabel =
+    dmSettings.autoPrepareMode === "auto_draft"
+      ? "Auto-Draft"
+      : dmSettings.autoPrepareMode === "auto_prefill"
+        ? "Auto-Pre-fill"
+        : "Notify";
+
+  if (pill) {
+    if (!enabled) {
+      pill.className = "pill wait";
+      pill.textContent = "Watcher: OFF";
+    } else if (state && state.lastOk === false) {
+      pill.className = "pill due";
+      pill.textContent = "Watcher: Error";
+    } else {
+      pill.className = "pill ok";
+      pill.textContent = `Watcher: ${modeLabel} (${mins}m)`;
+    }
+  }
+
+  if (text) {
+    if (!enabled) {
+      text.textContent = "Watcher paused. Enable it above to get live badge & desktop alerts.";
+      text.className = "inline-note mt-sm";
+    } else if (!state || !state.lastCheckedAt) {
+      text.textContent = `Watcher ON (${modeLabel}, every ${mins}m) — waiting for first check.`;
+      text.className = "inline-note mt-sm";
+    } else if (state.lastOk === false) {
+      text.textContent = `Last check failed (${formatLocalTime(state.lastCheckedAt)}): ${state.lastError || "Unknown error"}`;
+      text.className = "inline-note mt-sm";
+    } else {
+      const extra = state.seeded ? ` • ${state.dueCount ?? 0} due` : "";
+      const newNote = state.lastNewCount > 0 ? ` • ${state.lastNewCount} new` : "";
+      text.textContent = `Last checked: ${formatLocalTime(state.lastCheckedAt)}${extra}${newNote} • Mode: ${modeLabel}`;
+      text.className = "inline-note ok mt-sm";
+    }
+  }
+}
+
 async function loadAllSettings() {
-  const data = await chrome.storage.local.get([SETTINGS_KEY, DM_SETTINGS_KEY, RESUME_KEY, DM_STATE_KEY]);
+  const data = await chrome.storage.local.get([
+    SETTINGS_KEY,
+    DM_SETTINGS_KEY,
+    RESUME_KEY,
+    DM_STATE_KEY,
+    WATCHER_STATE_KEY
+  ]);
   extSettings = data[SETTINGS_KEY] || {};
   const savedDm = data[DM_SETTINGS_KEY] || {};
   dmSettings = { ...DEFAULT_DM_SETTINGS, ...savedDm };
@@ -242,14 +312,22 @@ async function loadAllSettings() {
     }
   }
 
+  const parsedDelay = dmSettings.delayHours === "" || dmSettings.delayHours == null ? 3 : Math.max(0, Number(dmSettings.delayHours));
+  dmSettings.delayHours = Number.isFinite(parsedDelay) ? parsedDelay : 3;
   $("delayHours").value = dmSettings.delayHours;
-  $("lblDelayHours").textContent = dmSettings.delayHours;
+  syncDelayLabels(dmSettings.delayHours);
   $("notebookName").value = dmSettings.notebookName || DEFAULT_DM_SETTINGS.notebookName;
   $("notebookUrl").value = dmSettings.notebookUrl || "";
   $("modelName").value = dmSettings.modelName || DEFAULT_DM_SETTINGS.modelName;
   $("thinkingLevel").value = dmSettings.thinkingLevel || DEFAULT_DM_SETTINGS.thinkingLevel;
   $("gemName").value = dmSettings.gemName || DEFAULT_DM_SETTINGS.gemName;
   $("geminiPrompt").value = typeof savedDm.geminiPrompt === "string" ? savedDm.geminiPrompt : "";
+
+  $("watcherEnabled").checked = dmSettings.watcherEnabled !== false;
+  $("watcherIntervalMin").value = Math.max(1, Math.min(60, Number(dmSettings.watcherIntervalMin || 5)));
+  $("autoPrepareMode").value = ["notify", "auto_draft", "auto_prefill"].includes(dmSettings.autoPrepareMode)
+    ? dmSettings.autoPrepareMode
+    : "notify";
 
   $("cfgSheetUrl").textContent = extSettings.sheetUrl || "Not set";
   $("cfgAppsScriptUrl").textContent = extSettings.appsScriptUrl || "Not set";
@@ -270,6 +348,7 @@ async function loadAllSettings() {
 
   renderResumeBadge(data[RESUME_KEY] || null);
   showLiveBanner(data[DM_STATE_KEY] || null);
+  renderWatcherStatus(data[WATCHER_STATE_KEY] || null);
   checkFileAccess();
   refreshProfilesDirUi();
 }
@@ -280,23 +359,61 @@ $("btnOpenSheet").addEventListener("click", () => {
 
 $("btnRecheckFileAccess").addEventListener("click", checkFileAccess);
 
-$("btnSaveDmSettings").addEventListener("click", () => {
+function saveAllDmSettings(feedbackElId) {
+  const rawDelay = String($("delayHours").value ?? "").trim();
+  const parsedDelay = rawDelay === "" ? 3 : Math.max(0, Number(rawDelay));
+  const rawInterval = String($("watcherIntervalMin").value ?? "").trim();
+  const parsedInterval = rawInterval === "" ? 5 : Math.max(1, Math.min(60, Number(rawInterval)));
+
   dmSettings = {
-    delayHours: Math.max(0, Number($("delayHours").value || 3)),
+    delayHours: Number.isFinite(parsedDelay) ? parsedDelay : 3,
     notebookName: $("notebookName").value.trim() || DEFAULT_DM_SETTINGS.notebookName,
     notebookUrl: $("notebookUrl").value.trim(),
     modelName: $("modelName").value.trim() || DEFAULT_DM_SETTINGS.modelName,
     thinkingLevel: $("thinkingLevel").value || DEFAULT_DM_SETTINGS.thinkingLevel,
     gemUrl: "",
     gemName: $("gemName").value.trim() || DEFAULT_DM_SETTINGS.gemName,
-    geminiPrompt: $("geminiPrompt").value.trim()
+    geminiPrompt: $("geminiPrompt").value.trim(),
+    watcherEnabled: Boolean($("watcherEnabled").checked),
+    watcherIntervalMin: Number.isFinite(parsedInterval) ? parsedInterval : 5,
+    autoPrepareMode: ["notify", "auto_draft", "auto_prefill"].includes($("autoPrepareMode").value)
+      ? $("autoPrepareMode").value
+      : "notify"
   };
-  $("lblDelayHours").textContent = dmSettings.delayHours;
+  syncDelayLabels(dmSettings.delayHours);
   chrome.storage.local.set({ [DM_SETTINGS_KEY]: dmSettings }, () => {
-    const el = $("saveMsg");
-    el.hidden = false;
-    setTimeout(() => (el.hidden = true), 2500);
+    const el = $(feedbackElId);
+    if (el) {
+      el.hidden = false;
+      setTimeout(() => (el.hidden = true), 2500);
+    }
+    chrome.storage.local.get([WATCHER_STATE_KEY], (d) => renderWatcherStatus(d[WATCHER_STATE_KEY] || null));
     refreshQueue();
+  });
+}
+
+$("btnSaveDmSettings").addEventListener("click", () => saveAllDmSettings("saveMsg"));
+$("btnSaveWatcherSettings").addEventListener("click", () => saveAllDmSettings("watcherSaveMsg"));
+
+$("btnCheckWatcherNow").addEventListener("click", () => {
+  const btn = $("btnCheckWatcherNow");
+  btn.disabled = true;
+  btn.textContent = "Checking…";
+  chrome.runtime.sendMessage({ type: "WATCHER_CHECK_NOW" }, (res) => {
+    btn.disabled = false;
+    btn.textContent = "Check Now";
+    chrome.storage.local.get([WATCHER_STATE_KEY], (d) => renderWatcherStatus(d[WATCHER_STATE_KEY] || null));
+    if (res && res.ok) {
+      refreshQueue();
+    }
+  });
+});
+
+$("btnTestNotification").addEventListener("click", () => {
+  chrome.runtime.sendMessage({ type: "TEST_NOTIFICATION" }, (res) => {
+    if (!res || !res.ok) {
+      $("watcherStatusText").textContent = "Could not display notification — check Windows/Chrome notification permissions.";
+    }
   });
 });
 
@@ -497,7 +614,14 @@ function renderQueue() {
   };
 
   renderList("listDue", queueData.due, "due", "No contacts are due right now.");
-  renderList("listWaiting", queueData.waiting, "waiting", "No contacts currently in the 3-hour countdown.");
+  renderList(
+    "listWaiting",
+    queueData.waiting,
+    "waiting",
+    dmSettings.delayHours === 0
+      ? "No contacts waiting (0h delay — accepted contacts appear immediately above)."
+      : `No contacts currently in the ${dmSettings.delayHours}-hour countdown.`
+  );
   renderList("listDone", queueData.done, "done", "No sent or skipped referral DMs yet.");
 }
 
@@ -602,8 +726,17 @@ $("btnRunNext").addEventListener("click", () => {
 
 // Live status updates from background.js
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes[DM_STATE_KEY]) {
+  if (area !== "local") return;
+  if (changes[DM_STATE_KEY]) {
     showLiveBanner(changes[DM_STATE_KEY].newValue || null);
+  }
+  if (changes[WATCHER_STATE_KEY]) {
+    const prev = changes[WATCHER_STATE_KEY].oldValue || {};
+    const next = changes[WATCHER_STATE_KEY].newValue || null;
+    renderWatcherStatus(next);
+    if (next && next.dueCount !== prev.dueCount && !busy) {
+      refreshQueue();
+    }
   }
 });
 
