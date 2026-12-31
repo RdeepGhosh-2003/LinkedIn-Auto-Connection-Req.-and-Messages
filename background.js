@@ -294,26 +294,8 @@ async function connectViaProfileMoreTab(profileUrl, name, settings) {
     }
     const tabId = tempTab.id;
 
-    // Wait for page load complete (up to 15s)
-    await new Promise((resolve) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          chrome.tabs.onUpdated.removeListener(onUpd);
-          resolve();
-        }
-      }, 15000);
-      const onUpd = (id, info) => {
-        if (id === tabId && info.status === "complete" && !settled) {
-          settled = true;
-          clearTimeout(timer);
-          chrome.tabs.onUpdated.removeListener(onUpd);
-          resolve();
-        }
-      };
-      chrome.tabs.onUpdated.addListener(onUpd);
-    });
+    // Wait for page load complete (up to 15s), checking current status immediately to avoid races
+    await waitForTabComplete(tabId, 15000);
 
     // Retry while profile top-card buttons hydrate
     let lastRes = { outcome: "profile_loading" };
@@ -366,25 +348,7 @@ async function fetchProfileExperienceTab(profileUrl, targetCompany) {
     }
     const tabId = tempTab.id;
 
-    await new Promise((resolve) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          chrome.tabs.onUpdated.removeListener(onUpd);
-          resolve();
-        }
-      }, 15000);
-      const onUpd = (id, info) => {
-        if (id === tabId && info.status === "complete" && !settled) {
-          settled = true;
-          clearTimeout(timer);
-          chrome.tabs.onUpdated.removeListener(onUpd);
-          resolve();
-        }
-      };
-      chrome.tabs.onUpdated.addListener(onUpd);
-    });
+    await waitForTabComplete(tabId, 15000);
 
     let lastRes = { ok: false, loading: true, exFormatted: "" };
     for (let attempt = 0; attempt < 6; attempt++) {
@@ -780,22 +744,26 @@ async function setDmState(patch) {
 function waitForTabComplete(tabId, timeoutMs = 20000) {
   return new Promise((resolve) => {
     let settled = false;
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        chrome.tabs.onUpdated.removeListener(onUpd);
-        resolve(false);
-      }
-    }, timeoutMs);
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpd);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
     const onUpd = (id, info) => {
-      if (id === tabId && info.status === "complete" && !settled) {
-        settled = true;
-        clearTimeout(timer);
-        chrome.tabs.onUpdated.removeListener(onUpd);
-        resolve(true);
+      if (id === tabId && info.status === "complete") {
+        finish(true);
       }
     };
     chrome.tabs.onUpdated.addListener(onUpd);
+    chrome.tabs.get(tabId, (tab) => {
+      if (chrome.runtime.lastError || !tab) return;
+      if (tab.status === "complete") {
+        finish(true);
+      }
+    });
   });
 }
 

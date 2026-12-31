@@ -457,6 +457,12 @@
       text = text.slice(0, parenMatch.index).trim();
     }
 
+    // Normalize common LinkedIn headline dividers (" l ", " • ", " · ") before an Ex/Past/Former marker
+    text = text.replace(
+      /\s+(?:l|[•·])\s+(?=(?:ex(?:\s*[-–—:]\s*|\s+)|past\s*:|former(?:ly)?\s+|previously\s+))/gi,
+      " | "
+    );
+
     const segments = text
       .split(/\s*\|\s*/)
       .map((s) => s.replace(/^Current:\s*/i, "").trim())
@@ -487,7 +493,9 @@
       const pastParts = String(pastRole)
         .replace(/\s+/g, " ")
         .trim()
-        .split(/\s*(?:\||,)\s*/)
+        .split(
+          /\s*\|\s*|\s*,(?!\s*(?:(?:inc|llc|llp|ltd|limited|corp|corporation|plc|pvt|private|gmbh|s\.a|b\.v)\b\.?|co\.?(?=\s*(?:,|\||$))))\s*/i
+        )
         .map((s) => formatExEntry(s.replace(exPrefixRe, "").trim()))
         .filter(Boolean);
       const existingLower = new Set(exParts.map((p) => p.toLowerCase()));

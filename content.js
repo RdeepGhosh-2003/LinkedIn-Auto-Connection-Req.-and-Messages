@@ -381,7 +381,7 @@
       return "LinkedIn displayed a security verification or sign-in screen. Stopping immediately.";
     }
     if (
-      /verify (it['’]s|that it is|you are) (you|human)|security verification|complete this quick verification|let['’]s do a quick security check|captcha|challenge/i.test(
+      /verify (it['’]s|that it is|you are) (you|human)|security verification|complete this quick verification|let['’]s do a quick security check|captcha|(?:security|verification)\s+challenge|complete\s+(?:this|the)\s+challenge/i.test(
         bodyText
       )
     ) {
@@ -406,10 +406,40 @@
     );
   }
 
+  function isElementVisible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    try {
+      const style = window.getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+        return false;
+      }
+    } catch {}
+    return true;
+  }
+
+  function clickElementClean(el) {
+    if (!el) return;
+    try {
+      el.scrollIntoView({ block: "center", inline: "nearest" });
+    } catch {}
+    try {
+      el.focus({ preventScroll: true });
+    } catch {}
+    try {
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, view: window }));
+      el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, view: window }));
+    } catch {}
+    el.click();
+  }
+
   function findModal() {
-    const modals = Array.from(document.querySelectorAll('.artdeco-modal, [role="dialog"]')).filter((m) => {
+    const modals = Array.from(
+      document.querySelectorAll('.artdeco-modal, [role="dialog"], [aria-modal="true"]')
+    ).filter((m) => {
       const r = m.getBoundingClientRect();
-      return r.width > 100 && r.height > 60;
+      return r.width > 100 && r.height > 60 && isElementVisible(m);
     });
     return modals[modals.length - 1] || null;
   }
@@ -670,13 +700,30 @@
     loadStorage().then(({ settings }) => syncState(settings));
   }
 
-  async function handleInviteModal(personName, settings, verifyContainer = null) {
+  async function handleInviteModal(personName, settings, verifyContainer = null, options = {}) {
     const blockerAfterClick = detectSafetyBlocker();
     if (blockerAfterClick) {
       return { outcome: "blocked", reason: blockerAfterClick };
     }
 
-    const modal = findModal();
+    const waitForModalMs = Math.max(0, options.waitForModalMs != null ? Number(options.waitForModalMs) : 2500);
+    const deadline = Date.now() + waitForModalMs;
+    let modal = findModal();
+    while (!modal && Date.now() < deadline) {
+      const midBlocker = detectSafetyBlocker();
+      if (midBlocker) {
+        return { outcome: "blocked", reason: midBlocker };
+      }
+      if (verifyContainer) {
+        const updatedAction = extractAction(verifyContainer);
+        if (updatedAction.status === "pending") {
+          return { outcome: "sent" };
+        }
+      }
+      await sleep(300);
+      modal = findModal();
+    }
+
     if (!modal) {
       if (verifyContainer) {
         await sleep(500);
@@ -775,12 +822,20 @@
       .trim();
   }
 
-  function extractProfileExperience(targetCompany = "") {
+  function extractProfileExperience(targetCompany = "", options = {}) {
     const blocker = detectSafetyBlocker();
     if (blocker) return { ok: false, blocked: true, reason: blocker };
 
+    const autoScroll = Boolean(options.autoScroll);
     const anchor = document.querySelector("#experience");
     if (!anchor) {
+      if (autoScroll) {
+        try {
+          const maxScroll = Math.max(0, document.body.scrollHeight - window.innerHeight);
+          const nextY = Math.min(maxScroll, Math.max(window.scrollY + 550, Math.round(document.body.scrollHeight * 0.45)));
+          if (nextY > window.scrollY) window.scrollTo(0, nextY);
+        } catch {}
+      }
       return { ok: false, loading: true, entries: [], exFormatted: "" };
     }
     const section = anchor.closest("section") || anchor.parentElement;
@@ -795,6 +850,15 @@
     const topItems = allItems.filter(
       (el) => !allItems.some((other) => other !== el && other.contains(el))
     );
+
+    if (topItems.length === 0) {
+      if (autoScroll) {
+        try {
+          anchor.scrollIntoView({ block: "center" });
+        } catch {}
+      }
+      return { ok: false, loading: true, entries: [], exFormatted: "" };
+    }
 
     const entries = [];
     for (const li of topItems) {
@@ -836,6 +900,15 @@
       }
     }
 
+    if (entries.length === 0) {
+      if (autoScroll) {
+        try {
+          anchor.scrollIntoView({ block: "center" });
+        } catch {}
+      }
+      return { ok: false, loading: true, entries: [], exFormatted: "" };
+    }
+
     const pastEntries = entries.filter((e) => !e.isCurrent);
     return {
       ok: true,
@@ -856,35 +929,70 @@
   }
 
   function findConnectItemInDropdown() {
-    const menus = Array.from(
-      document.querySelectorAll('.artdeco-dropdown__content--is-open, [role="menu"], .artdeco-dropdown__content')
-    ).filter((m) => {
+    const isMenuVisible = (m) => {
       const r = m.getBoundingClientRect();
-      return r.width > 40 && r.height > 40;
-    });
+      return r.width > 40 && r.height > 40 && isElementVisible(m);
+    };
+
+    const primaryMenus = Array.from(
+      document.querySelectorAll('.artdeco-dropdown__content--is-open, [role="menu"]')
+    ).filter(isMenuVisible);
+    const fallbackMenus = Array.from(document.querySelectorAll(".artdeco-dropdown__content")).filter(
+      (m) => !primaryMenus.includes(m) && isMenuVisible(m)
+    );
+    const menus = [...primaryMenus, ...fallbackMenus];
+
+    const isConnectElement = (el) => {
+      const txt = cleanText(el.textContent || "");
+      const aria = cleanText(el.getAttribute("aria-label") || "");
+      return /^connect$/i.test(txt) || /^invite\b.*\bto connect$/i.test(aria) || /^connect\b/i.test(aria);
+    };
+
+    const tiers = [
+      'button, a, [role="button"], [role="menuitem"]',
+      "div.artdeco-dropdown__item",
+      "li"
+    ];
 
     for (const menu of menus) {
-      const items = Array.from(
-        menu.querySelectorAll('[role="button"], button, a, li, div.artdeco-dropdown__item')
-      ).filter((el) => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      });
+      const allItems = Array.from(menu.querySelectorAll(tiers.join(", "))).filter(
+        (el) => isElementVisible(el) && !el.disabled && el.getAttribute("aria-disabled") !== "true"
+      );
 
-      const alreadyConn = items.find((el) => /remove connection/i.test(cleanText(el.textContent)));
-      if (alreadyConn) return { status: "already_connected", el: null };
+      const alreadyConn = allItems.find((el) => /remove connection/i.test(cleanText(el.textContent)));
+      if (alreadyConn) return { status: "already_connected", el: null, menu };
 
-      const pendingItem = items.find((el) => /^(pending|withdraw)$/i.test(cleanText(el.textContent)));
-      if (pendingItem) return { status: "already_pending", el: null };
+      const pendingItem = allItems.find((el) => /^(pending|withdraw)$/i.test(cleanText(el.textContent)));
+      if (pendingItem) return { status: "already_pending", el: null, menu };
 
-      const connectItem = items.find((el) => {
-        const txt = cleanText(el.textContent || "");
-        const aria = cleanText(el.getAttribute("aria-label") || "");
-        return /^connect$/i.test(txt) || /^invite\b.*\bto connect$/i.test(aria);
-      });
-      if (connectItem) return { status: "connect", el: connectItem };
+      for (const selector of tiers) {
+        const candidates = Array.from(menu.querySelectorAll(selector)).filter(
+          (el) =>
+            isElementVisible(el) &&
+            !el.disabled &&
+            el.getAttribute("aria-disabled") !== "true" &&
+            isConnectElement(el)
+        );
+        if (candidates.length === 0) continue;
+
+        // Prefer the innermost matching element (avoid outer <li> wrappers)
+        const innermost = candidates.filter(
+          (el) => !candidates.some((other) => other !== el && el.contains(other))
+        );
+        const preferred =
+          innermost.find((el) => /^invite\b.*\bto connect$/i.test(cleanText(el.getAttribute("aria-label") || ""))) ||
+          innermost[0];
+
+        if (preferred) {
+          const innerInteractive =
+            selector === "li"
+              ? preferred.querySelector('button, a, [role="button"], [role="menuitem"], div.artdeco-dropdown__item')
+              : null;
+          return { status: "connect", el: innerInteractive || preferred, menu };
+        }
+      }
     }
-    return { status: "none", el: null };
+    return { status: "none", el: null, menu: null };
   }
 
   async function connectFromProfilePage(personName, settings) {
@@ -901,10 +1009,15 @@
     });
     if (buttons.length === 0) return { outcome: "profile_loading" };
 
-    const getExIfEnabled = () => {
+    const getExIfEnabled = async () => {
       if (!settings || !settings.fetchExRoles) return "";
-      const exp = extractProfileExperience(settings.targetCompany || "");
-      return exp && exp.ok ? exp.exFormatted : "";
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const exp = extractProfileExperience(settings.targetCompany || "", { autoScroll: true });
+        if (exp && exp.ok) return exp.exFormatted || "";
+        if (!exp || !exp.loading) break;
+        await sleep(700);
+      }
+      return "";
     };
 
     // Check if Pending already
@@ -922,10 +1035,10 @@
       return /^connect$/i.test(t) || /^invite\b.*\bto connect$/i.test(a);
     });
     if (directConnect) {
-      directConnect.click();
-      await sleep(1100);
-      const res = await handleInviteModal(personName, settings, topCard);
-      return { ...res, exFormatted: res.outcome === "sent" || res.outcome === "sent_unconfirmed" ? getExIfEnabled() : "" };
+      clickElementClean(directConnect);
+      await sleep(700);
+      const res = await handleInviteModal(personName, settings, topCard, { waitForModalMs: 4500 });
+      return { ...res, exFormatted: res.outcome === "sent" || res.outcome === "sent_unconfirmed" ? await getExIfEnabled() : "" };
     }
 
     // 2. Otherwise click "More" button on top card -> "Connect"
@@ -958,10 +1071,20 @@
       return { outcome: "no_connect_option" };
     }
 
-    menuRes.el.click();
-    await sleep(1100);
-    const res = await handleInviteModal(personName, settings, topCard);
-    return { ...res, exFormatted: res.outcome === "sent" || res.outcome === "sent_unconfirmed" ? getExIfEnabled() : "" };
+    clickElementClean(menuRes.el);
+    await sleep(450);
+
+    // If clicking the item left the dropdown open with no modal, try its inner clickable child once
+    if (!findModal() && menuRes.menu && document.contains(menuRes.menu) && isElementVisible(menuRes.menu)) {
+      const innerTarget = menuRes.el.querySelector('button, a, [role="button"], [role="menuitem"], span');
+      if (innerTarget && innerTarget !== menuRes.el) {
+        innerTarget.click();
+        await sleep(300);
+      }
+    }
+
+    const res = await handleInviteModal(personName, settings, topCard, { waitForModalMs: 4500 });
+    return { ...res, exFormatted: res.outcome === "sent" || res.outcome === "sent_unconfirmed" ? await getExIfEnabled() : "" };
   }
 
   async function startRun() {
@@ -1260,6 +1383,7 @@
         if (result.outcome === "sent" || result.outcome === "sent_unconfirmed") {
           runner.sent++;
           seenUrls.add(profile.profileUrl);
+          let expBlockedReason = null;
           if (settings.fetchExRoles) {
             runner.message = `Fetching past roles for ${profile.name}…`;
             await syncState(settings);
@@ -1270,13 +1394,8 @@
                 targetCompany: companyLabel
               });
               if (expRes && expRes.blocked) {
-                runner.status = "blocked";
-                runner.blocker = expRes.reason;
-                runner.message = expRes.reason;
-                await syncState(settings);
-                return { ok: false, error: expRes.reason };
-              }
-              if (expRes && expRes.ok && expRes.exFormatted) {
+                expBlockedReason = expRes.reason;
+              } else if (expRes && expRes.ok && expRes.exFormatted) {
                 profile.ex = expRes.exFormatted;
               }
             } catch {}
@@ -1300,11 +1419,26 @@
               settings
             );
           }
+          if (expBlockedReason) {
+            runner.status = "blocked";
+            runner.blocker = expBlockedReason;
+            runner.message = expBlockedReason;
+            await syncState(settings);
+            return { ok: false, error: expBlockedReason };
+          }
           runner.message = `Sent (${runner.sent}/${runner.maxRequests}): ${profile.name}`;
           await syncState(settings);
         } else {
           runner.skipped++;
-          if (settings.logProfiles && result.outcome === "email_required") {
+          if (settings.logProfiles) {
+            const statusLabel =
+              result.outcome === "email_required"
+                ? "Skipped (Email Required)"
+                : "Skipped (Connect Failed)";
+            const reasonText =
+              result.outcome === "email_required"
+                ? evalRes.reason
+                : `${evalRes.reason}${result.outcome ? ` • ${result.outcome}` : ""}`;
             await appendLog(
               {
                 id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1316,8 +1450,8 @@
                 ex: profile.ex,
                 designation: profile.designation,
                 location: profile.location || "",
-                status: "Skipped (Email Required)",
-                reason: evalRes.reason,
+                status: statusLabel,
+                reason: reasonText,
                 sheetSynced: false
               },
               settings
@@ -1422,7 +1556,7 @@
     }
 
     if (msg.type === "GET_PROFILE_EXPERIENCE") {
-      sendResponse(extractProfileExperience(msg.targetCompany || ""));
+      sendResponse(extractProfileExperience(msg.targetCompany || "", { autoScroll: true }));
       return true;
     }
 

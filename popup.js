@@ -583,7 +583,7 @@ function getFilteredLogs() {
     }
     if (q) {
       const f = getNormalizedLogFields(r);
-      return `${f.name} ${f.current} ${f.ex} ${r.designation} ${f.status} ${f.location} ${f.company} ${f.profileUrl}`.toLowerCase().includes(q);
+      return `${f.name} ${f.current} ${f.ex} ${r.designation} ${f.status} ${f.reason} ${f.location} ${f.company} ${f.profileUrl}`.toLowerCase().includes(q);
     }
     return true;
   });
@@ -631,7 +631,7 @@ function renderLogs() {
           ${r.sheetSynced ? `<span class="pill synced">Sheet ✓</span>` : ""}
         </div>
       </div>
-      <div class="log-role">${escapeHtml(f.current || "Not listed")}${f.ex ? `<div style="color:#64748b;font-size:10.5px;margin-top:2px;">Ex: ${escapeHtml(f.ex)}</div>` : ""}</div>
+      <div class="log-role">${escapeHtml(f.current || "Not listed")}${f.ex ? `<div style="color:#64748b;font-size:10.5px;margin-top:2px;">Ex: ${escapeHtml(f.ex)}</div>` : ""}${/^skipped/i.test(f.status) && f.reason ? `<div style="color:#92400e;font-size:10.5px;margin-top:2px;">${escapeHtml(f.reason)}</div>` : ""}</div>
       <div class="log-meta">
         <span>${escapeHtml(f.location || f.company || "")}</span>
         <span>${escapeHtml(formatDate(f.timestamp))}</span>
