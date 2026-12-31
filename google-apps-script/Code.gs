@@ -57,6 +57,9 @@ const GMAIL_QUERY = "from:invitations@linkedin.com newer_than:45d";
 const GMAIL_MAX_THREADS = 100;
 const PROCESSED_IDS_PROP = "LRC_PROCESSED_MSG_IDS";
 const MAX_STORED_MSG_IDS = 350; // Keeps property value safely under Apps Script's 9 KB limit
+const AUTO_ADD_UNKNOWN_ACCEPTS = true;   // true = add manually connected acceptances not yet in Sheet
+const AUTO_ADD_HIGH_SIGNAL_ONLY = false; // false = add all manual acceptances
+const MANUAL_ACCEPT_REASON = "Manual connection (from Gmail)";
 // Optional high-signal phone push notifications (zero email clutter!)
 // Set PUSH_PROVIDER to "ntfy", "telegram", or "discord" and fill ONLY that provider's field.
 const PUSH_PROVIDER = "none";         // "none" | "ntfy" | "telegram" | "discord"
@@ -112,6 +115,7 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu("LinkedIn Sync")
     .addItem("Sync accepted connections now", SYNC_HANDLER_NAME)
+    .addItem("Backfill manual accepts (last 45d, no push)", "backfillManualAcceptsNoPush")
     .addSeparator()
     .addItem("Enable auto-sync (every 3 hours)", "setupEvery3HoursTrigger")
     .addItem("Stop auto-sync", "removeAcceptedSyncTriggers")
@@ -315,6 +319,28 @@ function doPost(e) {
         sheet.getRange(matchRow, COL_PROFILE_PDF).setValue(payload.profilePdf);
       }
 
+      // Phase 2: fill blank profile columns from live profile scrape (never overwrite existing data)
+      const fillIfBlank = (col, val) => {
+        if (typeof val !== "string") return;
+        const cleaned = val.trim();
+        if (!cleaned) return;
+        const cell = sheet.getRange(matchRow, col);
+        if (!String(cell.getValue() || "").trim()) {
+          cell.setValue(cleaned);
+        }
+      };
+      const existingComp = String(sheet.getRange(matchRow, COL_COMPANY).getValue() || "").trim();
+      const effectiveComp =
+        (typeof payload.company === "string" && payload.company.trim()) || existingComp;
+      fillIfBlank(COL_NAME, payload.name ? cleanPersonNameServer(payload.name) : "");
+      fillIfBlank(COL_COMPANY, payload.company);
+      fillIfBlank(
+        COL_CURRENT,
+        payload.current ? cleanCurrentRoleServer(payload.current, effectiveComp) : ""
+      );
+      fillIfBlank(COL_EX, payload.ex);
+      fillIfBlank(COL_LOCATION, payload.location ? cleanLocationServer(payload.location) : "");
+
       return jsonResponse({ ok: true, rowNumber: matchRow });
     }
 
@@ -458,6 +484,12 @@ function splitDesignationServer(rawDesignation, company) {
     text = text.slice(0, parenMatch.index).trim();
   }
 
+  // Normalize common LinkedIn headline dividers (" l ", " • ", " · ") before an Ex/Past/Former marker
+  text = text.replace(
+    /\s+(?:l|[•·])\s+(?=(?:ex(?:\s*[-–—:]\s*|\s+)|past\s*:|former(?:ly)?\s+|previously\s+))/gi,
+    " | "
+  );
+
   const segments = text
     .split(/\s*\|\s*/)
     .map((s) => s.replace(/^Current:\s*/i, "").trim())
@@ -511,9 +543,189 @@ function isAcceptedInvitationEmail(subject, htmlBody, plainBody) {
   );
 }
 
-function extractSingleSenderName(fromHeader) {
+function extractSingleSenderNameRaw(fromHeader) {
   const m = String(fromHeader || "").match(/^\s*"?([^"<]+?)\s+via\s+LinkedIn"?\s*</i);
-  return m ? normalizeName(m[1]) : "";
+  return m ? cleanPersonNameServer(m[1]) : "";
+}
+
+function extractSingleSenderName(fromHeader) {
+  return extractSingleSenderNameRaw(fromHeader).toLowerCase();
+}
+
+function decodeHtmlEntitiesServer(str) {
+  return String(str || "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCharCode(code) : "";
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCharCode(code) : "";
+    });
+}
+
+function stripHtmlTagsServer(html) {
+  return decodeHtmlEntitiesServer(
+    String(html || "")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+  )
+    .replace(/\s+/g, " ")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .trim();
+}
+
+function buildCanonicalProfileUrl(slug) {
+  const clean = safeDecode(String(slug || "")).trim().replace(/^\/+|\/+$/g, "");
+  if (!clean) return "";
+  return "https://www.linkedin.com/in/" + clean + "/";
+}
+
+function parseEmailHeadline(rawHeadline) {
+  const headline = stripHtmlTagsServer(rawHeadline || "");
+  if (!headline) return { current: "", company: "", ex: "" };
+
+  const initial = splitDesignationServer(headline, "");
+  const segments = String(initial.current || "")
+    .split(/\s*\|\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  let company = "";
+  for (const seg of segments) {
+    const m = seg.match(/^(.+?)\s+(?:at|@)\s+(.+)$/i);
+    if (m && m[2]) {
+      const candidate = m[2].replace(/\s*[,;–—-]+$/, "").trim();
+      if (candidate && candidate.length <= 80 && !/\bmutual\s+connections?\b/i.test(candidate)) {
+        company = candidate;
+        break;
+      }
+    }
+  }
+
+  const finalCurrent = company
+    ? cleanCurrentRoleServer(initial.current, company)
+    : initial.current;
+
+  return {
+    current: finalCurrent || "",
+    company: company || "",
+    ex: initial.ex || ""
+  };
+}
+
+/**
+ * Extracts ONLY the actual accepter(s) from a LinkedIn accepted-invitation email,
+ * strictly excluding "Suggestions from ...'s network" / pymk_card links.
+ */
+function extractAcceptedContacts(subject, fromHeader, htmlBody, plainBody, isDigest) {
+  const html = String(htmlBody || "");
+  // Strip everything from the "Suggestions from ..." section onward so PYMK strangers are never parsed
+  const suggMatch = html.match(/Suggestions\s+from\s+[^<]{1,80}network/i);
+  const mainHtml = suggMatch ? html.slice(0, suggMatch.index) : html;
+
+  const linkRe = /<a\b([^>]*href="([^"]*linkedin\.com\/(?:comm\/)?in\/([a-zA-Z0-9_%-]+)[^"]*)"[^>]*)>([\s\S]*?)<\/a>/gi;
+  const results = [];
+  const bySlug = new Map();
+
+  let m;
+  let fallbackSlug = "";
+  let preferredSingle = null;
+
+  while ((m = linkRe.exec(mainHtml)) !== null) {
+    const attrs = m[1] || "";
+    const href = decodeHtmlEntitiesServer(m[2] || "");
+    const rawSlug = m[3] || "";
+    const slug = safeDecode(rawSlug).toLowerCase().replace(/\/+$/, "");
+    const linkText = cleanPersonNameServer(stripHtmlTagsServer(m[4] || ""));
+
+    if (!slug) continue;
+    // Hard-exclude PYMK / suggested connection cards
+    if (/pymk_card/i.test(href) || /pymk_card/i.test(attrs)) continue;
+
+    if (!fallbackSlug) fallbackSlug = slug;
+
+    const isSingleNameLink =
+      /data-test-id="pymk-entity_profile-name-link"/i.test(attrs) ||
+      (/email~accept~invite~single/i.test(href) && /[-~]name(?:&|$)/i.test(href));
+
+    if (!isDigest) {
+      if (isSingleNameLink && !preferredSingle) {
+        preferredSingle = {
+          slug,
+          profileUrl: buildCanonicalProfileUrl(slug),
+          name: linkText || extractSingleSenderNameRaw(fromHeader),
+          headline: ""
+        };
+      } else if (!preferredSingle && linkText && !/message|view profile/i.test(linkText)) {
+        preferredSingle = {
+          slug,
+          profileUrl: buildCanonicalProfileUrl(slug),
+          name: linkText,
+          headline: ""
+        };
+      }
+      continue;
+    }
+
+    // Digest mode: only collect distinct non-PYMK profile links with real display names
+    const existing = bySlug.get(slug);
+    if (!existing) {
+      const entry = {
+        slug,
+        profileUrl: buildCanonicalProfileUrl(slug),
+        name: linkText && !/message|view profile/i.test(linkText) ? linkText : "",
+        headline: ""
+      };
+      bySlug.set(slug, entry);
+      results.push(entry);
+    } else if (!existing.name && linkText && !/message|view profile/i.test(linkText)) {
+      existing.name = linkText;
+    }
+  }
+
+  if (!isDigest) {
+    let headline = "";
+    const hlMatch = mainHtml.match(/<tr\b[^>]*data-test-id="pymk-entity_headline"[^>]*>([\s\S]*?)<\/tr>/i);
+    if (hlMatch) {
+      headline = stripHtmlTagsServer(hlMatch[1]);
+    }
+    if (preferredSingle) {
+      preferredSingle.headline = headline;
+      return [preferredSingle];
+    }
+    if (fallbackSlug) {
+      return [
+        {
+          slug: fallbackSlug,
+          profileUrl: buildCanonicalProfileUrl(fallbackSlug),
+          name: extractSingleSenderNameRaw(fromHeader),
+          headline
+        }
+      ];
+    }
+    // Plain-text fallback when HTML contains no /in/ link at all
+    const plainSlug = extractProfileSlug(plainBody);
+    if (plainSlug) {
+      return [
+        {
+          slug: plainSlug,
+          profileUrl: buildCanonicalProfileUrl(plainSlug),
+          name: extractSingleSenderNameRaw(fromHeader),
+          headline: ""
+        }
+      ];
+    }
+    return [];
+  }
+
+  return results;
 }
 
 function loadProcessedIds() {
@@ -537,10 +749,15 @@ function saveProcessedIds(idsArray) {
 /**
  * Scans recent LinkedIn accepted-invitation emails (both single and digest emails),
  * matches them against the Referrals sheet by Profile URL slug first (with an exact
- * unique full-name fallback for single-accept emails), and marks Status = "Connected"
- * while recording the acceptance email timestamp in column I ("Connected At").
+ * unique full-name fallback for single-accept emails), marks matched rows as
+ * Status = "Connected", AND optionally auto-adds manually connected acceptances
+ * that aren't in the Sheet yet (strictly excluding PYMK suggested strangers).
  */
-function syncAcceptedConnections() {
+function syncAcceptedConnections(options) {
+  const opts = options || {};
+  const ignoreCache = Boolean(opts.ignoreCache);
+  const notify = opts.notify !== false;
+
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) {
     Logger.log("Skipped sync: another execution holds the script lock.");
@@ -550,13 +767,10 @@ function syncAcceptedConnections() {
   try {
     const sheet = getOrCreateSheet();
     const lastRow = sheet.getLastRow();
-    if (lastRow <= 1) {
-      Logger.log("Referrals sheet has no data rows yet.");
-      return { checkedEmails: 0, updatedRows: 0 };
-    }
-
-    const rowCount = lastRow - 1;
-    const rows = sheet.getRange(2, 1, rowCount, HEADERS.length).getValues();
+    const existingRowCount = lastRow > 1 ? lastRow - 1 : 0;
+    const rows = existingRowCount > 0
+      ? sheet.getRange(2, 1, existingRowCount, HEADERS.length).getValues()
+      : [];
 
     // Index rows by LinkedIn /in/<slug> (Col B, primary) and cleaned full name (Col A, fallback)
     const slugToIndices = new Map();
@@ -581,18 +795,21 @@ function syncAcceptedConnections() {
     let checkedEmails = 0;
     let acceptedEmails = 0;
     let updatedRows = 0;
+    let addedManualRows = 0;
     const updatedNames = [];
     const newlyConnectedRows = [];
     const newlyProcessed = [];
     const statusCol = rows.map((r) => [r[COL_STATUS - 1]]);
     const connectedAtCol = rows.map((r) => [r[COL_CONNECTED_AT - 1]]);
+    const rowsToAppend = [];
+    const addedSlugsInRun = new Set();
     let dirty = false;
 
     for (const thread of threads) {
       const messages = thread.getMessages();
       for (const msg of messages) {
         const msgId = msg.getId();
-        if (processedSet.has(msgId)) continue;
+        if (!ignoreCache && processedSet.has(msgId)) continue;
 
         checkedEmails++;
         const subject = msg.getSubject() || "";
@@ -601,21 +818,29 @@ function syncAcceptedConnections() {
         const plainBody = msg.getPlainBody() || "";
 
         if (!isAcceptedInvitationEmail(subject, htmlBody, plainBody)) {
-          newlyProcessed.push(msgId);
-          processedSet.add(msgId);
+          if (!processedSet.has(msgId)) {
+            newlyProcessed.push(msgId);
+            processedSet.add(msgId);
+          }
           continue;
         }
 
         acceptedEmails++;
         const isDigest = /email_accept_invite_digest/i.test(htmlBody) ||
           /you are receiving accepted invitation emails/i.test(plainBody);
-        const slugs = extractAllProfileSlugs(htmlBody, plainBody);
+        const contacts = extractAcceptedContacts(subject, from, htmlBody, plainBody, isDigest);
         const acceptedIso = msg.getDate().toISOString();
 
         const matchedIndices = new Set();
-        for (const slug of slugs) {
-          const idxs = slugToIndices.get(slug) || [];
-          for (const idx of idxs) matchedIndices.add(idx);
+        const unmatchedContacts = [];
+
+        for (const contact of contacts) {
+          const idxs = contact.slug ? (slugToIndices.get(contact.slug) || []) : [];
+          if (idxs.length > 0) {
+            for (const idx of idxs) matchedIndices.add(idx);
+          } else {
+            unmatchedContacts.push(contact);
+          }
         }
 
         // Safe fallback: if a single-accept email didn't match a slug (e.g. changed vanity URL),
@@ -625,6 +850,7 @@ function syncAcceptedConnections() {
           const idxs = senderName ? (nameToIndices.get(senderName) || []) : [];
           if (idxs.length === 1) {
             matchedIndices.add(idxs[0]);
+            unmatchedContacts.length = 0;
           }
         }
 
@@ -649,21 +875,65 @@ function syncAcceptedConnections() {
           }
         }
 
-        newlyProcessed.push(msgId);
-        processedSet.add(msgId);
+        // Auto-add manually connected people not yet in the Sheet
+        if (AUTO_ADD_UNKNOWN_ACCEPTS && unmatchedContacts.length > 0) {
+          for (const contact of unmatchedContacts) {
+            if (!contact.slug || !contact.name) continue;
+            if (addedSlugsInRun.has(contact.slug)) continue;
+
+            const parsed = parseEmailHeadline(contact.headline || "");
+            if (AUTO_ADD_HIGH_SIGNAL_ONLY && !isHighSignalRole(parsed.current, "")) {
+              continue;
+            }
+
+            addedSlugsInRun.add(contact.slug);
+            const cleanName = cleanPersonNameServer(contact.name);
+            rowsToAppend.push([
+              cleanName,
+              contact.profileUrl,
+              parsed.current,
+              parsed.company,
+              parsed.ex,
+              "",                   // Location (backfilled later by extension Phase 2)
+              CONNECTED_STATUS,
+              MANUAL_ACCEPT_REASON,
+              acceptedIso,          // Connected At
+              acceptedIso,          // Timestamp
+              "", "", "", ""        // DM Status, DM Sent At, Draft Message, Profile PDF
+            ]);
+            addedManualRows++;
+            updatedNames.push(cleanName + " [manual]");
+            newlyConnectedRows.push({
+              name: cleanName,
+              profileUrl: contact.profileUrl,
+              current: parsed.current,
+              company: parsed.company,
+              matchReason: MANUAL_ACCEPT_REASON
+            });
+          }
+        }
+
+        if (!processedSet.has(msgId)) {
+          newlyProcessed.push(msgId);
+          processedSet.add(msgId);
+        }
       }
     }
 
-    if (dirty) {
-      sheet.getRange(2, COL_STATUS, rowCount, 1).setValues(statusCol);
-      sheet.getRange(2, COL_CONNECTED_AT, rowCount, 1).setValues(connectedAtCol);
+    if (dirty && existingRowCount > 0) {
+      sheet.getRange(2, COL_STATUS, existingRowCount, 1).setValues(statusCol);
+      sheet.getRange(2, COL_CONNECTED_AT, existingRowCount, 1).setValues(connectedAtCol);
+    }
+
+    if (rowsToAppend.length > 0) {
+      sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, HEADERS.length).setValues(rowsToAppend);
     }
 
     if (newlyProcessed.length > 0) {
       saveProcessedIds(processedList.concat(newlyProcessed));
     }
 
-    if (newlyConnectedRows.length > 0 && PUSH_PROVIDER !== "none") {
+    if (notify && newlyConnectedRows.length > 0 && PUSH_PROVIDER !== "none") {
       const notifyRows = PUSH_HIGH_SIGNAL_ONLY
         ? newlyConnectedRows.filter((r) => isHighSignalRole(r.current, r.matchReason))
         : newlyConnectedRows;
@@ -682,10 +952,11 @@ function syncAcceptedConnections() {
     }
 
     Logger.log(
-      "Checked %s new message(s) (%s accepted email(s)); marked %s row(s) as Connected: %s",
+      "Checked %s message(s) (%s accepted email(s)); updated %s row(s), added %s manual row(s): %s",
       checkedEmails,
       acceptedEmails,
       updatedRows,
+      addedManualRows,
       updatedNames.join(", ") || "none"
     );
 
@@ -693,11 +964,20 @@ function syncAcceptedConnections() {
       checkedEmails: checkedEmails,
       acceptedEmails: acceptedEmails,
       updatedRows: updatedRows,
+      addedManualRows: addedManualRows,
       updatedNames: updatedNames
     };
   } finally {
     lock.releaseLock();
   }
+}
+
+/**
+ * One-time helper: re-scans the last 45 days of LinkedIn accepted-invitation emails
+ * without triggering phone push alerts, adding any missed manual connections idempotently.
+ */
+function backfillManualAcceptsNoPush() {
+  return syncAcceptedConnections({ ignoreCache: true, notify: false });
 }
 
 /**
