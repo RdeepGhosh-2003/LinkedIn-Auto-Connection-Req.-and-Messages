@@ -867,12 +867,123 @@
     return fillOpenComposer(payload);
   }
 
+  function cleanExpCompany(raw) {
+    return cleanText(raw)
+      .replace(/\s*[•·]\s*(full-time|part-time|internship|contract|self-employed|freelance|seasonal|trainee|apprenticeship|permanent).*$/i, "")
+      .trim();
+  }
+
+  function readExperienceEntries(autoScroll = false) {
+    const anchor = document.querySelector("#experience");
+    if (!anchor) {
+      if (autoScroll) {
+        try {
+          const maxScroll = Math.max(0, document.body.scrollHeight - window.innerHeight);
+          const nextY = Math.min(maxScroll, Math.max(window.scrollY + 550, Math.round(document.body.scrollHeight * 0.45)));
+          if (nextY > window.scrollY) window.scrollTo(0, nextY);
+        } catch {}
+      }
+      return { loading: true, entries: [] };
+    }
+    const section = anchor.closest("section") || anchor.parentElement;
+    if (!section) return { loading: true, entries: [] };
+
+    const allItems = Array.from(
+      section.querySelectorAll("ul > li.artdeco-list__item, ul > li[class*='pvs-list__paged-list-item']")
+    );
+    const topItems = allItems.filter(
+      (el) => !allItems.some((other) => other !== el && other.contains(el))
+    );
+    if (topItems.length === 0) {
+      if (autoScroll) {
+        try { anchor.scrollIntoView({ block: "center" }); } catch {}
+      }
+      return { loading: true, entries: [] };
+    }
+
+    const entries = [];
+    for (const li of topItems) {
+      const subList = li.querySelector("div.pvs-entity__sub-components ul, ul");
+      const subItems = subList
+        ? Array.from(subList.querySelectorAll(":scope > li")).filter((s) =>
+            s.querySelector('span[aria-hidden="true"]')
+          )
+        : [];
+      if (subItems.length > 0 && subItems.some((s) => /\b(19|20)\d{2}\b|\bpresent\b/i.test(s.textContent || ""))) {
+        const compHeader = li.querySelector('.t-bold span[aria-hidden="true"]');
+        const companyName = cleanExpCompany(compHeader ? compHeader.textContent : "");
+        for (const sub of subItems) {
+          const roleEl = sub.querySelector('.t-bold span[aria-hidden="true"]');
+          const role = cleanText(roleEl ? roleEl.textContent : "");
+          if (!role) continue;
+          const dateText = Array.from(sub.querySelectorAll('.pvs-entity__caption-wrapper, .t-black--light span[aria-hidden="true"]'))
+            .map((e) => cleanText(e.textContent))
+            .join(" ");
+          entries.push({ role, company: companyName, isCurrent: /\bpresent\b/i.test(dateText) });
+        }
+        continue;
+      }
+      const roleEl = li.querySelector('.t-bold span[aria-hidden="true"]');
+      const compEl = li.querySelector('.t-14.t-normal:not(.t-black--light) span[aria-hidden="true"]');
+      const dateText = Array.from(li.querySelectorAll('.pvs-entity__caption-wrapper, .t-black--light span[aria-hidden="true"]'))
+        .map((e) => cleanText(e.textContent))
+        .join(" ");
+      const role = cleanText(roleEl ? roleEl.textContent : "");
+      const companyName = cleanExpCompany(compEl ? compEl.textContent : "");
+      if (role || companyName) {
+        entries.push({ role, company: companyName, isCurrent: /\bpresent\b/i.test(dateText) });
+      }
+    }
+    return { loading: entries.length === 0, entries };
+  }
+
+  async function extractProfileSnapshot(options = {}) {
+    const autoScroll = Boolean(options.autoScroll);
+    const includeExperience = options.includeExperience !== false;
+    const card = getTopCard();
+    const nameEl = card.querySelector("h1") || document.querySelector("main h1");
+    const headlineEl = card.querySelector(".text-body-medium");
+    const locEl =
+      card.querySelector(".text-body-small.inline.t-black--light.break-words") ||
+      Array.from(card.querySelectorAll("span.text-body-small.inline")).find((el) =>
+        /,|\bindia\b|\barea\b|\bremote\b/i.test(cleanText(el.textContent))
+      );
+
+    let experienceEntries = [];
+    if (includeExperience) {
+      const maxAttempts = autoScroll ? 4 : 1;
+      for (let i = 0; i < maxAttempts; i++) {
+        const exp = readExperienceEntries(autoScroll);
+        if (!exp.loading && exp.entries.length > 0) {
+          experienceEntries = exp.entries;
+          break;
+        }
+        if (i < maxAttempts - 1) await sleep(650);
+      }
+    }
+
+    return {
+      ok: true,
+      name: cleanText(nameEl ? nameEl.textContent : ""),
+      headline: cleanText(headlineEl ? headlineEl.textContent : ""),
+      location: cleanText(locEl ? locEl.textContent : ""),
+      experienceEntries
+    };
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || !msg.type) return;
 
     if (msg.type === "DM_PING") {
       sendResponse({ ok: true, url: location.href });
       return;
+    }
+
+    if (msg.type === "GET_PROFILE_SNAPSHOT") {
+      extractProfileSnapshot(msg)
+        .then(sendResponse)
+        .catch((err) => sendResponse({ ok: false, error: err.message }));
+      return true;
     }
 
     if (msg.type === "SAVE_PROFILE_PDF") {
