@@ -1344,6 +1344,18 @@ async function runReferralPipeline(msg) {
     }
   }
 
+  let profileSnapshot = null;
+  if (profileReady) {
+    try {
+      const snap = await chrome.tabs.sendMessage(profileTab.id, {
+        type: "GET_PROFILE_SNAPSHOT",
+        includeExperience: true,
+        autoScroll: false
+      });
+      if (snap && snap.ok) profileSnapshot = snap;
+    } catch {}
+  }
+
   pendingPdfRename = {
     filename: expectedPdfFilename,
     startedAt: Date.now(),
@@ -1413,12 +1425,39 @@ async function runReferralPipeline(msg) {
   }
 
   const profileTabReplacedByAmbry = dlRes.mode === "ambry" && dlRes.tabId === profileTab.id;
+
+  // Phase 2: if profileTab is still intact and we didn't get experience entries yet, scroll & capture them
+  if (
+    !profileTabReplacedByAmbry &&
+    profileReady &&
+    (!profileSnapshot || !Array.isArray(profileSnapshot.experienceEntries) || profileSnapshot.experienceEntries.length === 0)
+  ) {
+    try {
+      const snap2 = await chrome.tabs.sendMessage(profileTab.id, {
+        type: "GET_PROFILE_SNAPSHOT",
+        includeExperience: true,
+        autoScroll: true
+      });
+      if (snap2 && snap2.ok) {
+        profileSnapshot = {
+          ...(profileSnapshot || {}),
+          ...snap2,
+          name: (profileSnapshot && profileSnapshot.name) || snap2.name || "",
+          headline: (profileSnapshot && profileSnapshot.headline) || snap2.headline || "",
+          location: (profileSnapshot && profileSnapshot.location) || snap2.location || ""
+        };
+      }
+    } catch {}
+  }
+  const backfillPatch = buildProfileBackfillPatch(profileSnapshot, company);
+
   if (!pdfData.ok) {
     if (appsScriptUrl) {
       await postToAppsScript(appsScriptUrl, {
         action: "updateDm",
         profileUrl,
-        profilePdf: savedPdfFilename
+        profilePdf: savedPdfFilename,
+        ...backfillPatch
       });
     }
     await setDmState({
@@ -1542,7 +1581,8 @@ async function runReferralPipeline(msg) {
       profileUrl,
       dmStatus: "Draft Ready",
       draftMessage,
-      profilePdf: savedPdfFilename
+      profilePdf: savedPdfFilename,
+      ...backfillPatch
     });
   }
 
@@ -1683,6 +1723,40 @@ async function runReferralPipeline(msg) {
 }
 
 // ---------- Worker Window, Numbered Company Chats, Auto-Mark-Sent & Self-Check ----------
+
+function buildProfileBackfillPatch(snapshot, fallbackCompany = "") {
+  if (!snapshot || !snapshot.ok) return {};
+  const patch = {};
+  const rawName = String(snapshot.name || "").trim();
+  const rawHeadline = String(snapshot.headline || "").trim();
+  const rawLocation = String(snapshot.location || "").trim();
+  const entries = Array.isArray(snapshot.experienceEntries) ? snapshot.experienceEntries : [];
+
+  if (rawName) patch.name = globalThis.LRC.cleanPersonName(rawName);
+  if (rawLocation) patch.location = globalThis.LRC.cleanLocation(rawLocation);
+
+  const currentExp = entries.find((e) => e && e.isCurrent && e.company);
+  let detectedCompany = currentExp ? String(currentExp.company).trim() : "";
+  if (!detectedCompany && rawHeadline) {
+    const hlSplit = globalThis.LRC.splitDesignation(rawHeadline, "", "");
+    const m = String(hlSplit.current || "").match(/^(.+?)\s+(?:at|@)\s+([^|]+)$/i);
+    if (m && m[2]) detectedCompany = m[2].trim();
+  }
+  const effectiveCompany = detectedCompany || fallbackCompany || "";
+  if (detectedCompany) patch.company = detectedCompany;
+
+  if (rawHeadline) {
+    const split = globalThis.LRC.splitDesignation(rawHeadline, "", effectiveCompany);
+    if (split.current) patch.current = split.current;
+    if (split.ex) patch.ex = split.ex;
+  }
+
+  const pastEntries = entries.filter((e) => e && !e.isCurrent);
+  const expFormatted = globalThis.LRC.formatExperienceList(pastEntries, effectiveCompany);
+  if (expFormatted) patch.ex = expFormatted;
+
+  return patch;
+}
 
 function normalizeCompanyChatKey(company) {
   return String(company || "")
